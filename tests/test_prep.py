@@ -1,4 +1,4 @@
-"""`podio prep`: one file in, the same kind of file out, ready for production."""
+"""`podio prep`: one file in, one file out, ready for the NLE."""
 
 import shutil
 import subprocess
@@ -108,15 +108,15 @@ def test_a_wav_comes_out_a_wav_at_delivery_loudness_and_nothing_else(episode):
     assert sorted(p.name for p in episode.iterdir()) == ["ian.wav", "ian_prepped.wav"]
 
 
-def test_a_video_comes_out_the_same_container_with_its_picture_copied(episode):
+def test_a_video_comes_out_a_mov_with_its_picture_copied_and_pcm_audio(episode):
     make_video(episode / "ian.mp4")
 
     assert prep(episode, str(episode / "ian.mp4")) == 0
 
-    out = episode / "ian_prepped.mp4"
-    assert streams_of(out) == ["mpeg4,video", "aac,audio"]
+    out = episode / "ian_prepped.mov"
+    assert streams_of(out) == ["mpeg4,video", "pcm_s24le,audio"]
     integrated, peak = loudness_of(out)
-    assert integrated == pytest.approx(-16.0, abs=1.0)
+    assert integrated == pytest.approx(-16.0, abs=0.5)
     assert peak <= -1.0
 
 
@@ -198,7 +198,7 @@ def test_a_rig_s_audio_delay_holds_the_audio_back_by_whole_frames(episode):
 
     assert prep(episode, "--no-bleep", str(episode / "josh.mp4")) == 0
 
-    out = episode / "josh_prepped.mp4"
+    out = episode / "josh_prepped.mov"
     assert max_volume_of_head(out, 0.15) < -60
     assert max_volume_of_head(episode / "josh.mp4", 0.15) > -40
 

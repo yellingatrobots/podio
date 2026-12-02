@@ -11,10 +11,11 @@ import tempfile
 import textwrap
 from pathlib import Path
 
-from . import __version__, capture, ffmpeg, prep
+from . import __version__, capture, ffmpeg, master, prep
 from .bleep import render_file
 from .clean import measure_chain, process, report
 from .config import EPISODE_CONFIG, episode_template, find_takes, load_take
+from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
 from .detect import transcribe_and_detect
 from .transcribe import WhisperXTranscriber
 from .wordlist import WordList
@@ -49,6 +50,41 @@ def _cmd_prep(args) -> int:
     if failed:
         report(f"error: {failed} of {len(jobs)} file(s) failed")
         return 1
+    return 0
+
+
+def _cmd_master(args) -> int:
+    """Bring the NLE's export to delivery loudness and encode it to publish."""
+    source = args.file
+    out = args.out or master.output_path(source)
+    if not source.is_file():
+        report(f"error: no file at {source}")
+        return 1
+    if out.resolve() == source.resolve():
+        report(f"error: {out} is the file to master; name another with --out")
+        return 1
+    try:
+        result = master.master(source, out, compress=not args.no_compress)
+    except (ValueError, RuntimeError) as error:
+        report(f"error: {error}")
+        return 1
+
+    rendered, delivered = result.leveled.rendered, result.delivered
+    report(
+        f"master export I {result.source.integrated_lufs:6.1f} LUFS"
+        f"  TP {result.source.true_peak_db:5.1f} dB"
+        f"  ->  I {rendered.integrated_lufs:6.1f} LUFS"
+        f"  TP {rendered.true_peak_db:5.1f} dB"
+        f"  ->  encoded I {delivered.integrated_lufs:6.1f} LUFS"
+        f"  TP {delivered.true_peak_db:5.1f} dB"
+    )
+    if not meets_delivery(delivered.integrated_lufs, delivered.true_peak_db):
+        report(
+            f"master WARN  {out.name} is I {delivered.integrated_lufs:.1f} LUFS"
+            f"  TP {delivered.true_peak_db:.1f} dB, outside "
+            f"{TARGET_LUFS:g} LUFS / {TRUE_PEAK_LIMIT_DB:g} dBTP"
+        )
+    print(f"wrote {out}")
     return 0
 
 
@@ -210,10 +246,12 @@ def _cmd_normalize(args) -> int:
 
 #: The top-level help, written out because argparse lists subcommands flat.
 OVERVIEW = """\
-Make podcast recordings ready for production.
+Make podcast recordings ready for production, and master the edit.
 
   podio prep FILE...   NAME.mp4 or NAME.wav ──▶ clean ──▶ -16 LUFS ──▶ bleep
-                       ──▶ NAME_prepped.mp4 or NAME_prepped.wav
+                       ──▶ NAME_prepped.mov or NAME_prepped.wav
+  podio master FILE    the NLE's export ──▶ compress ──▶ -16 LUFS
+                       ──▶ FILE_mastered.mp4
   podio init [FILE...] write audio.toml: every setting, at its default
   podio devices        list the microphones a bumper can be recorded from
   podio bumper [OUT]   record an intro or outro straight to a 48 kHz wav
@@ -301,14 +339,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep = command(
         "prep",
         """
-        make each FILE ready for production.
+        make each FILE ready for the NLE.
 
           NAME.mp4 or NAME.wav
             1  clean   the rig's chain, at 48 kHz
             2  level   -16 LUFS integrated, under -1 dBTP
             3  detect  transcribe (WhisperX), match the wordlist
             4  bleep   a tone over each word found
-          ──▶ NAME_prepped.mp4 (picture copied, 192 kbps AAC)
+          ──▶ NAME_prepped.mov (picture copied, 24-bit PCM)
               or NAME_prepped.wav (24-bit, 48 kHz)
 
         A NAME.wav beside NAME.mp4 is the audio; the mp4 then only gives the
@@ -335,6 +373,32 @@ def build_parser() -> argparse.ArgumentParser:
                              "wordlist, else the one podio ships)")
     add_take_arguments(p_prep)
     p_prep.set_defaults(func=_cmd_prep)
+
+    p_master = command(
+        "master",
+        """
+        master the NLE's export for publishing.
+
+          FILE, e.g. EPISODE.mov exported with PCM audio
+            1  compress  gain to -16 LUFS, then one gentle bus compressor
+                         over the mix (2:1 above -18 dB)
+            2  level     gain and a true-peak limiter to -16 LUFS integrated,
+                         under -1 dBTP
+            3  encode    picture copied, audio to 192 kbps AAC
+          ──▶ FILE_mastered.mp4
+
+        The picture is copied, so export a codec an mp4 carries (H.264).
+        Export the audio as PCM: this then writes its only lossy encode.
+        The encoded file is metered, and a miss of the target is reported.
+        """,
+    )
+    p_master.add_argument("file", type=Path, metavar="FILE",
+                          help="the NLE's export: a .mov (or other video)")
+    p_master.add_argument("--out", type=Path, default=None,
+                          help="output file (default: FILE_mastered.mp4)")
+    p_master.add_argument("--no-compress", action="store_true",
+                          help="no bus compressor: level and limit only")
+    p_master.set_defaults(func=_cmd_master)
 
     p_init = command(
         "init",

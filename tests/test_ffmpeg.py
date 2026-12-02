@@ -152,12 +152,20 @@ def test_leveling_limits_oversampled_and_leaves_the_level_alone():
     assert cmd[-1] == "master.wav"
 
 
-def test_the_prepped_video_copies_the_picture_and_encodes_aac():
-    cmd = encode_video_command(Path("ep.mp4"), Path("master.wav"), Path("out.mp4"))
+def test_the_mastered_video_copies_the_picture_and_encodes_aac():
+    cmd = encode_video_command(Path("ep.mov"), Path("master.wav"), Path("out.mp4"))
     assert cmd[cmd.index("-c:v") + 1] == "copy"
     assert cmd[cmd.index("-c:a") + 1] == "aac"
+    assert cmd[cmd.index("-b:a") + 1] == "192k"
     assert "+faststart" in cmd
     assert cmd[-1] == "out.mp4"
+
+
+def test_the_prepped_video_copies_the_picture_and_keeps_the_audio_pcm():
+    cmd = encode_video_command(Path("ep.mp4"), Path("a.wav"), Path("out.mov"))
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+    assert cmd[cmd.index("-c:a") + 1] == "pcm_s24le"
+    assert "-b:a" not in cmd
 
 
 STREAMS = """\

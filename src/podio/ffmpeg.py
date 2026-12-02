@@ -44,8 +44,8 @@ PCM_CONTAINERS = {".mov", ".mkv"}
 #: alimiter limits sample peaks. Run four times over the working rate, the
 #: samples land close enough to the inter-sample peaks to limit true peak.
 OVERSAMPLED_RATE = 4 * WORKING_RATE
-#: The audio of a prepped video. Transparent for speech, and a second AAC
-#: generation when the NLE exports stays inaudible.
+#: The audio of a mastered video: the one lossy encode an episode gets from
+#: podio. Transparent for speech.
 VIDEO_AUDIO_BITRATE = "192k"
 
 
@@ -314,23 +314,27 @@ def level_command(source: Path, gain_db: float, destination: Path) -> list[str]:
 def encode_video_command(
     video: Path, audio: Path, destination: Path, audio_delay_s: float = 0.0
 ) -> list[str]:
-    """Put finished audio over `video`'s picture, untouched, encoded to AAC.
+    """Put finished audio over `video`'s picture, the picture untouched.
 
-    A positive `audio_delay_s` holds the audio back behind silence; a negative
-    one cuts its head. -shortest keeps the result as long as the picture.
+    The audio stays 24-bit PCM where `destination` carries it (.mov, .mkv) and
+    is encoded to AAC anywhere else. A positive `audio_delay_s` holds the audio
+    back behind silence; a negative one cuts its head. -shortest keeps the
+    result as long as the picture.
     """
     shift = []
     if audio_delay_s > 0:
         shift = ["-af", f"adelay=delays={audio_delay_s * 1000:g}:all=1"]
     elif audio_delay_s < 0:
         shift = ["-af", f"atrim=start={-audio_delay_s:g},asetpts=PTS-STARTPTS"]
+    codec = _audio_codec(destination)
+    bitrate = ["-b:a", VIDEO_AUDIO_BITRATE] if codec == "aac" else []
     return [
         executable(), "-hide_banner", "-y",
         "-i", str(video),
         "-i", str(audio),
         "-map", "0:v?", "-map", "1:a", "-map_metadata", "0",
         *shift,
-        "-c:v", "copy", "-c:a", "aac", "-b:a", VIDEO_AUDIO_BITRATE,
+        "-c:v", "copy", "-c:a", codec, *bitrate,
         "-movflags", "+faststart",
         "-shortest",
         str(destination),

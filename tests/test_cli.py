@@ -25,13 +25,13 @@ def help_text(capsys):
 
 def test_the_overview_lists_the_primary_commands_and_points_at_debug(help_text):
     overview = help_text()
-    for command in ("prep", "devices", "bumper", "debug"):
+    for command in ("prep", "master", "devices", "bumper", "debug"):
         assert f"podio {command}" in overview
     for step in ("clean", "detect", "bleep", "mux", "normalize"):
         assert f"podio {step}" not in overview
 
 
-@pytest.mark.parametrize("old", ["run", "finish", "master", "clean", "detect",
+@pytest.mark.parametrize("old", ["run", "finish", "clean", "detect",
                                  "bleep", "mux", "normalize"])
 def test_the_old_top_level_commands_are_gone(old):
     with pytest.raises(SystemExit):
@@ -71,3 +71,11 @@ def test_the_rig_is_the_file_s_own_unless_given(command):
     assert build_parser().parse_args([*command, "intro.wav"]).rig is None
     args = build_parser().parse_args([*command, "--rig", "josh", "intro.wav"])
     assert args.rig == "josh"
+
+
+def test_master_takes_one_file_and_compresses_by_default():
+    args = build_parser().parse_args(["master", "episode.mov"])
+    assert str(args.file) == "episode.mov"
+    assert args.out is None
+    assert args.no_compress is False
+    assert build_parser().parse_args(["master", "--no-compress", "e.mov"]).no_compress

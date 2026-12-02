@@ -1,7 +1,7 @@
-"""Prep: one source file in, the same kind of file out, ready for production.
+"""Prep: one source file in, one file out, ready for the NLE.
 
     NAME.mp4 (or NAME.wav) ──▶ clean ──▶ -16 LUFS ──▶ detect ──▶ bleep
-                           ──▶ NAME_prepped.mp4 (or NAME_prepped.wav)
+                           ──▶ NAME_prepped.mov (or NAME_prepped.wav)
 
 Every intermediate lives in a working directory that is thrown away, unless
 the caller asks to keep it. Each file is independent of the others, so they
@@ -28,6 +28,9 @@ from .transcribe import WhisperXTranscriber
 from .wordlist import WordList
 
 OUTPUT_SUFFIX = "_prepped"
+#: What a prepped video is written as, whatever the source was: the container
+#: that carries the audio as PCM, so nothing is encoded before the master.
+VIDEO_SUFFIX = ".mov"
 
 
 @dataclass(frozen=True)
@@ -44,7 +47,8 @@ class Job:
 
 
 def output_path(media: Path) -> Path:
-    return media.with_name(f"{media.stem}{OUTPUT_SUFFIX}{media.suffix}")
+    suffix = ".wav" if media.suffix.lower() == ".wav" else VIDEO_SUFFIX
+    return media.with_name(f"{media.stem}{OUTPUT_SUFFIX}{suffix}")
 
 
 def plan(
@@ -131,8 +135,7 @@ def prep_one(job: Job) -> Path:
             ffmpeg.run(ffmpeg.encode_video_command(
                 job.media, audio, job.output, audio_delay_s=delay
             ))
-    # Encoding moves the true peak; the limiter's half-dB margin should absorb
-    # it, and this says so when it has not.
+    # Metered as written: this is the file the NLE gets.
     delivered = measure(job.output)
     if not meets_delivery(delivered.integrated_lufs, delivered.true_peak_db):
         report(
