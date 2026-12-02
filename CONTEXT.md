@@ -1,9 +1,9 @@
 # Podio
 
-The vocabulary for the audio pass that sits between raw per-speaker recordings
-and the NLE timeline for a *Yelling at Robots* episode. Prep cleans each take,
-brings it to delivery loudness and censors it. Syncing and cutting belong to the
-NLE, which does not set loudness again.
+The vocabulary for the audio passes on either side of the NLE timeline for a
+*Yelling at Robots* episode. Prep cleans each take, brings it to delivery
+loudness and censors it. Syncing and cutting belong to the NLE. Master brings
+the NLE's export back to delivery loudness and encodes it to publish.
 
 ## Language
 
@@ -67,9 +67,28 @@ intermediate: prep puts it back into the source's container.
 _Avoid_: final, master, bleeped file
 
 **Prepped Take**:
-What prep writes: `NAME_prepped.mp4` or `NAME_prepped.wav`, the same kind of
-file as the source. The deliverable — the file that goes to the NLE timeline.
+What prep writes: `NAME_prepped.mov` for a video, its picture copied and its
+audio 24-bit PCM, or `NAME_prepped.wav`. The file that goes to the NLE
+timeline.
 _Avoid_: final, master, output
+
+**Export**:
+What the NLE writes when the edit is done: one video with the mix of every
+prepped take, bumper and anything else on the timeline. A `.mov` with PCM
+audio, so that the master's encode is the only lossy one.
+_Avoid_: mixdown, render, final cut
+
+**Master**:
+The pass on the export, and the file it writes: `NAME_mastered.mp4`, the
+picture copied, the mix through the bus compressor and at delivery loudness,
+the audio AAC. The file that is published.
+_Avoid_: final, output, deliverable
+
+**Bus Compressor**:
+The one compressor the master puts over the whole mix, after a gain that
+brings the mix to delivery loudness. Fixed, not a stage of any chain: it
+evens out one speaker against another, which no rig can see.
+_Avoid_: glue, mix compressor, limiter
 
 **Stage**:
 One named step in the pass, carrying its own parameters. Most transform audio
@@ -83,9 +102,9 @@ The ordered sequence of enabled stages applied to a take.
 _Avoid_: pipeline, graph, filter string
 
 **Delivery Loudness**:
--16 LUFS integrated under -1 dBTP: what every take is brought to, by one
-constant gain and a true-peak limiter, rendered again until it settles. Fixed,
-not configurable.
+-16 LUFS integrated under -1 dBTP: what every take and the master are brought
+to, by one constant gain and a true-peak limiter, rendered again until it
+settles. Fixed, not configurable.
 _Avoid_: target loudness, LUFS target, working level, normalization
 
 **Working Rate**:

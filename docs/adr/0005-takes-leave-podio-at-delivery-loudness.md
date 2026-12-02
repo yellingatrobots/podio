@@ -1,5 +1,8 @@
 # Takes leave podio at delivery loudness
 
+_Partly superseded by 0006: prep writes a mov with PCM audio, and `podio master`
+runs on the NLE's export. Takes still leave prep at delivery loudness._
+
 Supersedes 0001 and 0003. Each take is now brought to -16 LUFS integrated, under
 -1 dBTP, by `podio prep`. The NLE syncs and cuts, but it does not set loudness again,
 and nothing runs after it. The gain-and-limiter loop that `podio master` used on the

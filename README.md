@@ -4,27 +4,33 @@ Written in ASD-STE100 Simplified Technical English.
 
 podio makes the raw recordings of a podcast ready for production. It cleans
 each recording, sets it to the delivery loudness, and puts a tone on the
-words to censor. The output is the same kind of file as the input.
+words to censor. After the edit, it masters the export of the video editor.
 
 In: one file for each speaker, an `.mp4` (or other video) or a `.wav`.
-Out: `NAME_prepped.mp4` or `NAME_prepped.wav`, at -16 LUFS integrated and
-below -1 dBTP, with less noise and with the tones.
+Out: `NAME_prepped.mov` or `NAME_prepped.wav`, at -16 LUFS integrated and
+below -1 dBTP, with less noise and with the tones. The audio is 24-bit PCM.
 
 ```
 NAME.mp4 ──▶ chain (denoise, gate, EQ, compress) ──▶ -16 LUFS ──▶ transcribe
-         ──▶ detect (word list) ──▶ tone on each span ──▶ NAME_prepped.mp4
+         ──▶ detect (word list) ──▶ tone on each span ──▶ NAME_prepped.mov
+
+EPISODE.mov (the export) ──▶ gain ──▶ bus compressor ──▶ -16 LUFS
+         ──▶ EPISODE_mastered.mp4 (picture copied, 192 kbps AAC)
 ```
 
 ```sh
 podio prep ian.mp4 josh.mp4    # the two files at the same time
+podio master episode.mov       # the export of the video editor
 podio init                     # write audio.toml: all the settings as comments
 podio devices                  # the microphones
 podio bumper intro.wav         # record a bumper
 ```
 
-The video editor does the synchronization and the cuts. It does not set the
-loudness again. Refer to
-[ADR 0005](docs/adr/0005-takes-leave-podio-at-delivery-loudness.md).
+The video editor does the synchronization and the cuts. Export a `.mov` with
+PCM audio from it. Then the AAC of the master is the only lossy encode of the
+audio. Refer to
+[ADR 0005](docs/adr/0005-takes-leave-podio-at-delivery-loudness.md) and
+[ADR 0006](docs/adr/0006-podio-masters-the-nle-export.md).
 
 ## Documents
 
@@ -162,8 +168,8 @@ network.
   tests do not use audio or a model.
 - **The manifest has no audio.** Detection makes an edit list. A different step
   reads that list and makes the audio.
-- **One gain change and a limiter.** podio brings each take to -16 LUFS with
-  one constant gain and a true-peak limiter. It does not use `loudnorm` —
+- **One gain change and a limiter.** podio brings each take, and the master,
+  to -16 LUFS with one constant gain and a true-peak limiter. It does not use `loudnorm` —
   refer to [ADR 0002](docs/adr/0002-static-gain-match-instead-of-loudnorm.md).
 - **One file, one process.** `prep` examines all the files before it starts.
   Then each file goes through its own process, and a failure of one file does

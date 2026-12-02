@@ -10,7 +10,9 @@ the [README](../README.md).
 | ----------------- | --------------------------------------------------------------------- |
 | take              | One recording. It has one speaker and one episode.                    |
 | prep              | The full procedure on one take. The command is `podio prep`.          |
-| prepped take      | The output of prep. It is ready for production.                       |
+| prepped take      | The output of prep. It is ready for the video editor.                 |
+| export            | The file that the video editor writes when the edit is complete.      |
+| master            | The output of `podio master`. It is the file to publish.              |
 | rig               | A file with the stable setup of one speaker. It has all the stages.   |
 | setting           | One key and its value in a rig or in `audio.toml`.                    |
 | stage             | One step in the chain. The gate is an example.                        |
@@ -75,17 +77,21 @@ podio does these steps on each file:
 2. It sets the audio to the delivery loudness: −16 LUFS, peaks below −1 dBTP.
 3. It transcribes the audio and finds the words of the word list.
 4. It puts a tone on each word that it found.
-5. It writes the audio back into a file of the same type. In a video, it moves
-   the audio by the `audio_delay_frames` of the rig.
+5. It writes the audio into a new file. In a video, it moves the audio by the
+   `audio_delay_frames` of the rig.
 
 podio writes one file for each input:
 
 | Input      | Output             | Contents                                         |
 | ---------- | ------------------ | ------------------------------------------------ |
-| `NAME.mp4` | `NAME_prepped.mp4` | The same picture, and the audio as 192 kbps AAC. |
+| `NAME.mp4` | `NAME_prepped.mov` | The same picture, and the audio as 24-bit PCM.   |
 | `NAME.wav` | `NAME_prepped.wav` | The audio, 24-bit, 48 kHz.                       |
 
+A prepped video is always a `.mov` file, because a `.mov` file can contain PCM
+audio. PCM audio has no loss.
+
 Import the prepped files into the video editor. Do not change their loudness.
+When the edit is complete, master the export. Refer to section 10.
 
 If a `NAME.wav` is in the same directory as `NAME.mp4`, podio uses the audio of
 the `.wav` file and the picture of the `.mp4` file. podio does not synchronize
@@ -450,11 +456,52 @@ podio bumper --device "RØDE PodMic USB"
 `podio bumper` is the only command that does not write over its output file. To
 record over a file, use the `--force` option.
 
-## 10. Command reference
+## 10. Master the edit
+
+Do these steps when the edit in the video editor is complete.
+
+1. Export the edit from the video editor as a `.mov` file. Use H.264 for the
+   picture and PCM for the audio (`pcm_s24le`, 48 kHz).
+2. Use this command:
+
+   ```sh
+   podio master episode.mov
+   ```
+
+podio does these steps on the export:
+
+1. It measures the loudness of the mix and sets it to −16 LUFS with one gain.
+2. It applies one compressor to the mix: 2:1 above −18 dB. This decreases the
+   difference between a loud speaker and a quiet speaker.
+3. It sets the audio to the delivery loudness: −16 LUFS, peaks below −1 dBTP.
+4. It copies the picture and encodes the audio as 192 kbps AAC.
+5. It measures the encoded file and shows the result.
+
+podio writes `episode_mastered.mp4`. This is the file to publish.
+
+podio copies the picture and does not encode it again. Thus the picture codec
+of the export must be a codec that an `.mp4` file can contain.
+
+An export with AAC audio is also permitted, for example an `.mp4` file. But
+then the audio is encoded two times.
+
+If the encoded file is more than 1 LU from −16 LUFS, or if a peak is above
+−1 dBTP, podio shows a `WARN` line. The file is written.
+
+| Option          | Function                                              |
+| --------------- | ----------------------------------------------------- |
+| `--no-compress` | Do not apply the compressor. Do the other steps.      |
+| `--out`         | The output file. The default is `FILE_mastered.mp4`.  |
+
+During the operation, podio writes two temporary audio files. For an episode
+of one hour with two channels, their total size is approximately 2.4 GB.
+
+## 11. Command reference
 
 | Command                 | Function                                                            |
 | ----------------------- | ------------------------------------------------------------------- |
-| `podio prep FILE...`    | Makes each file ready for production.                               |
+| `podio prep FILE...`    | Makes each file ready for the video editor.                         |
+| `podio master FILE`     | Masters the export of the video editor. Writes `FILE_mastered.mp4`. |
 | `podio init [FILE...]`  | Writes an `audio.toml` with all the settings as comments.           |
 | `podio devices`         | Shows the microphones of this machine.                              |
 | `podio bumper [OUT]`    | Records a bumper.                                                   |
@@ -497,6 +544,8 @@ span. `podio prep` uses the defaults.
 
 | Command           | Option      | Default               | Function                                   |
 | ----------------- | ----------- | --------------------- | ------------------------------------------ |
+| `master`          | `--no-compress` | off               | Do not apply the compressor.               |
+| `master`          | `--out`     | `FILE_mastered.mp4`   | The output file.                           |
 | `debug clean`     | `--dry-run` | off                   | Measure and show the chain. Write nothing. |
 | `debug bleep`     | `--out`     | `censored.wav`        | The output file.                           |
 | `debug bleep`     | `--freq`    | `1000`                | The frequency of the tone in Hz.           |
