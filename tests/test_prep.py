@@ -221,3 +221,29 @@ def test_a_file_not_named_after_a_rig_preps_with_the_rig_given(episode):
     assert prep(episode, "--no-bleep", str(episode / "intro.wav")) == 1
     assert prep(episode, "--no-bleep", "--rig", "josh", str(episode / "intro.wav")) == 0
     assert (episode / "intro_prepped.wav").exists()
+
+
+def test_a_stereo_take_leaves_prep_stereo_and_at_delivery_loudness(episode):
+    """The bleep used to downmix after the leveling: the same audio in one
+    channel meters 3 LU lower, so a stereo take came out at -19 LUFS."""
+    make_take(episode / "mono.wav")
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-i", str(episode / "mono.wav"),
+         "-ac", "2", str(episode / "ian.wav")],
+        check=True,
+    )
+    (episode / "mono.wav").unlink()
+
+    assert prep(episode, str(episode / "ian.wav")) == 0
+
+    out = episode / "ian_prepped.wav"
+    assert streams_of(out) == ["pcm_s24le,audio"]
+    channels = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=channels",
+         "-of", "csv=p=0", str(out)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert channels == "2"
+    integrated, peak = loudness_of(out)
+    assert integrated == pytest.approx(-16.0, abs=0.5)
+    assert peak <= -1.0

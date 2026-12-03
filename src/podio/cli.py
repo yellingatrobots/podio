@@ -528,9 +528,10 @@ def build_parser() -> argparse.ArgumentParser:
         """
         debug: put the tone over every span of one file.
 
-          1  decode   AUDIO at its own rate, as mono
+          1  decode   AUDIO at its own rate and channel count
           2  splice   a sine tone (1 kHz, --freq) at -19 dBFS RMS over each
-                      span MANIFEST lists; every other sample is untouched
+                      span MANIFEST lists, crossed over with the take for
+                      5 ms at each edge; every other sample is untouched
           ──▶ OUT (default censored.wav)
 
         OUT's extension picks the output: .wav is 24-bit audio; .mov or .mkv

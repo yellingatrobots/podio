@@ -2,7 +2,8 @@
 
 Pure transformation of the ``find_spans`` output — no audio or models. Applies a
 negative inset (shrinkage) so the onset of the first consonant and the tail of
-the last word stay audible, then drops collapsed spans and merges overlaps.
+the last word stay audible, then drops collapsed spans and merges the spans
+that overlap or touch.
 """
 
 from __future__ import annotations
@@ -27,11 +28,15 @@ def adjust_spans(
 
 
 def _merge_overlaps(spans: List[CensorSpan]) -> List[CensorSpan]:
-    """Merge spans that overlap, treating each as a half-open interval."""
+    """Merge spans that overlap or touch.
+
+    Two spans that touch are one stretch of tone. Left apart, the tone would
+    stop and start again from phase zero where they meet.
+    """
     merged: List[CensorSpan] = []
     for s in sorted(spans, key=lambda s: s.start):
         prev = merged[-1] if merged else None
-        if prev is not None and s.start < prev.end:
+        if prev is not None and s.start <= prev.end:
             merged[-1] = dataclasses.replace(
                 prev,
                 end=max(prev.end, s.end),

@@ -196,8 +196,6 @@ went from −58.8 dB to −93.3 dB. This episode used the earlier working level 
 
 - podio has no phonetic protection for the words that the ASR does not identify
   correctly. This is the primary risk of a missed word.
-- The censored output has one channel. podio mixes a two-channel source to one
-  channel.
 
 ## License
 
