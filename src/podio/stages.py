@@ -7,13 +7,29 @@ about them.
 """
 
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from .levels import Measured, db_to_linear, resolve_db
 
-DbParam = float | str
+
+def _readable_db(value: float | str) -> float | str:
+    """Reject a dB value that could never resolve, whatever the take measures."""
+    resolve_db(value, Measured(floor_db=0.0))
+    return value
+
+
+#: A level in dB, or an auto value such as "floor+12". Checked when the stage
+#: is built, so a misspelled reference stops prep before any work, not after
+#: the take has been measured.
+DbParam = Annotated[float | str, AfterValidator(_readable_db)]
+
+# The limits on the fields below are ffmpeg's own (`ffmpeg -h filter=NAME`).
+# A value ffmpeg would refuse is refused here instead, before any work.
+Hertz = Annotated[float, Field(gt=0, le=999_999)]
+Milliseconds = Annotated[float, Field(ge=0.01, le=9000)]
+Fraction = Annotated[float, Field(ge=0, le=1)]
 
 
 def _n(value: float) -> str:
@@ -39,7 +55,7 @@ class Stage(BaseModel):
 
 class Highpass(Stage):
     name: Literal["highpass"] = "highpass"
-    f: float = 80.0
+    f: Hertz = 80.0
 
     def filter(self, measured: Measured, models_dir: Path) -> str:
         return f"highpass=f={_n(self.f)}"
@@ -50,7 +66,7 @@ class Afftdn(Stage):
 
     name: Literal["afftdn"] = "afftdn"
     noise_floor_db: DbParam = "floor"
-    reduction_db: float = 12.0
+    reduction_db: float = Field(default=12.0, ge=0.01, le=97)
     track_noise: bool = True
 
     def filter(self, measured: Measured, models_dir: Path) -> str:
@@ -78,7 +94,7 @@ class RNNoise(Stage):
         if not model.is_file():
             raise ValueError(
                 f"no RNNoise model at {model}; set $RNNOISE_MODELS to the "
-                f"directory holding the .rnnn files, or pass --models"
+                f"directory holding the .rnnn files, or pass --rnnoise-models"
             )
         return f"arnndn=m={model}"
 
@@ -86,10 +102,10 @@ class RNNoise(Stage):
 class Gate(Stage):
     name: Literal["gate"] = "gate"
     threshold_db: DbParam = "floor+12"
-    range_db: float = -40.0
-    ratio: float = 6.0
-    attack_ms: float = 5.0
-    release_ms: float = 250.0
+    range_db: float = Field(default=-40.0, le=0)
+    ratio: float = Field(default=6.0, ge=1, le=9000)
+    attack_ms: Milliseconds = 5.0
+    release_ms: Milliseconds = 250.0
 
     def filter(self, measured: Measured, models_dir: Path) -> str:
         threshold = resolve_db(self.threshold_db, measured)
@@ -103,9 +119,9 @@ class Gate(Stage):
 class Band(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    f: float
-    width: float = 1.0
-    gain_db: float
+    f: Hertz
+    width: float = Field(default=1.0, gt=0, le=99_999)
+    gain_db: float = Field(ge=-900, le=900)
 
 
 class Eq(Stage):
@@ -126,10 +142,10 @@ class Eq(Stage):
 
 class Compressor(Stage):
     name: Literal["compressor"] = "compressor"
-    threshold_db: float = -18.0
-    ratio: float = 3.0
-    attack_ms: float = 5.0
-    release_ms: float = 60.0
+    threshold_db: float = Field(default=-18.0, ge=-60, le=0)
+    ratio: float = Field(default=3.0, ge=1, le=20)
+    attack_ms: float = Field(default=5.0, ge=0.01, le=2000)
+    release_ms: Milliseconds = 60.0
 
     def filter(self, measured: Measured, models_dir: Path) -> str:
         return (
@@ -140,9 +156,9 @@ class Compressor(Stage):
 
 class Deesser(Stage):
     name: Literal["deesser"] = "deesser"
-    intensity: float = 0.4
-    frequency: float = 0.5
-    max_reduction: float = 0.5
+    intensity: Fraction = 0.4
+    frequency: Fraction = 0.5
+    max_reduction: Fraction = 0.5
 
     def filter(self, measured: Measured, models_dir: Path) -> str:
         return (
@@ -160,12 +176,29 @@ REGISTRY: dict[str, type[Stage]] = {
 
 
 def build_stage(spec: dict[str, Any]) -> Stage:
+    """The stage a table of a rig or an audio.toml describes.
+
+    Raises ValueError, in one line a person can act on, for a stage podio
+    does not have, a setting the stage does not have, or a value out of range.
+    """
     spec = dict(spec)
     name = spec.get("name")
     if name not in REGISTRY:
         known = ", ".join(sorted(REGISTRY))
         raise ValueError(f"unknown stage {name!r}; available stages are: {known}")
-    return REGISTRY[name](**spec)
+    try:
+        return REGISTRY[name](**spec)
+    except ValidationError as error:
+        problems = "; ".join(_problem(e) for e in error.errors())
+        raise ValueError(f"stage {name}: {problems}") from None
+
+
+def _problem(error: Any) -> str:
+    """One pydantic error as `setting: what is wrong with it`."""
+    setting = ".".join(str(part) for part in error["loc"])
+    if error["type"] == "extra_forbidden":
+        return f"unknown setting {setting}"
+    return f"{setting}: {error['msg'].removeprefix('Value error, ')}"
 
 
 def build_chain(
@@ -178,3 +211,13 @@ def build_chain(
     """
     stages = [s for s in (build_stage(spec) for spec in specs) if s.enabled]
     return ",".join(f for f in (s.filter(measured, models_dir) for s in stages) if f)
+
+
+def check_chain(specs: list[dict[str, Any]], models_dir: Path) -> None:
+    """Raise ValueError now for whatever would stop this chain being built.
+
+    Building it against a stand-in measurement finds what the stages' own
+    fields cannot say: an RNNoise model that is not on disk. Nothing a stage
+    emits can fail on the floor itself, so the stand-in's value is immaterial.
+    """
+    build_chain(specs, Measured(floor_db=-60.0), models_dir)

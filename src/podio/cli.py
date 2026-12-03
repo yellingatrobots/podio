@@ -17,6 +17,7 @@ from .clean import measure_chain, process, report
 from .config import EPISODE_CONFIG, episode_template, find_takes, load_take
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
 from .detect import transcribe_and_detect
+from .stages import check_chain
 from .transcribe import WhisperXTranscriber
 from .wordlist import WordList
 
@@ -172,6 +173,8 @@ def _cmd_clean(args) -> int:
     """Clean and level each file on its own, with no detection or bleep."""
     try:
         takes = [load_take(Path(f), args.rigs, args.rig) for f in args.files]
+        for take in takes:
+            check_chain(take.chain, args.models)
         for take in takes:
             if args.dry_run:
                 _, chain = measure_chain(take, args.models)

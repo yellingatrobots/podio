@@ -247,3 +247,63 @@ def test_a_stereo_take_leaves_prep_stereo_and_at_delivery_loudness(episode):
     integrated, peak = loudness_of(out)
     assert integrated == pytest.approx(-16.0, abs=0.5)
     assert peak <= -1.0
+
+
+# Whatever can be known without rendering stops prep before any work starts.
+# "floor" is the first thing a take's work prints, so its absence is the proof.
+
+
+def test_a_misspelled_setting_in_audio_toml_stops_everything_before_any_work(
+    episode, capsys
+):
+    make_take(episode / "ian.wav")
+    make_take(episode / "josh.wav")
+    (episode / "audio.toml").write_text("[takes.josh.compressor]\nratoi = 4\n")
+
+    assert prep(episode, str(episode / "ian.wav"), str(episode / "josh.wav")) == 1
+
+    err = capsys.readouterr().err
+    assert "unknown setting ratoi" in err and "audio.toml" in err
+    assert "floor" not in err
+    assert not (episode / "ian_prepped.wav").exists()
+
+
+def test_a_missing_rnnoise_model_stops_everything_before_any_work(episode, capsys):
+    make_take(episode / "ian.wav")
+    (episode.parent / "rigs" / "ian.toml").write_text(
+        RIG + '\n[[stage]]\nname = "rnnoise"\nenabled = true\n'
+    )
+
+    assert prep(episode, "--rnnoise-models", str(episode), str(episode / "ian.wav")) == 1
+
+    err = capsys.readouterr().err
+    assert "ian.wav: no RNNoise model" in err
+    assert "floor" not in err
+
+
+def test_a_wordlist_with_a_misspelled_key_stops_everything_before_any_work(
+    episode, capsys
+):
+    make_take(episode / "ian.wav")
+    (episode / "words.toml").write_text('term = ["fuck"]\n')
+
+    assert prep(episode, "--wordlist", str(episode / "words.toml"),
+                str(episode / "ian.wav")) == 1
+
+    err = capsys.readouterr().err
+    assert "words.toml: unknown setting term" in err
+    assert "floor" not in err
+
+
+def test_an_audio_delay_on_a_file_with_no_picture_stops_everything_before_any_work(
+    episode, capsys
+):
+    (episode.parent / "rigs" / "josh.toml").write_text("audio_delay_frames = 3\n" + RIG)
+    make_take(episode / "josh.wav")
+    (episode / "josh.wav").rename(episode / "josh.mka")  # audio, and not a .wav
+
+    assert prep(episode, "--no-bleep", str(episode / "josh.mka")) == 1
+
+    err = capsys.readouterr().err
+    assert "josh.mka: audio_delay_frames = 3" in err and "frame rate" in err
+    assert "floor" not in err

@@ -24,6 +24,7 @@ from .clean import process, report, write_sidecar
 from .config import Take, load_take
 from .deliver import measure
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
+from .stages import check_chain
 from .transcribe import WhisperXTranscriber
 from .wordlist import WordList
 
@@ -44,10 +45,13 @@ class Job:
     rnnoise_models: Path
     #: Where intermediates are kept; None throws them away.
     keep: Path | None
+    #: The take's audio delay in seconds, at the frame rate of its picture.
+    #: Zero for a file with no picture.
+    audio_delay_s: float = 0.0
 
 
 def output_path(media: Path) -> Path:
-    suffix = ".wav" if media.suffix.lower() == ".wav" else VIDEO_SUFFIX
+    suffix = ".wav" if _is_wav(media) else VIDEO_SUFFIX
     return media.with_name(f"{media.stem}{OUTPUT_SUFFIX}{suffix}")
 
 
@@ -63,10 +67,13 @@ def plan(
     rnnoise_models: Path,
     keep_temp: Path | None,
 ) -> list[Job]:
-    """Resolve every file's take, rig and wordlist before any work starts.
+    """Resolve every file's take, rig, chain and wordlist before any work.
 
     Raises ValueError on the first file that cannot be prepped, so a typo costs
-    a second rather than the minutes another file has already spent.
+    a second rather than the minutes another file has already spent. Whatever
+    can be known without rendering is found here: a setting a stage does not
+    have, an RNNoise model that is not on disk, a wordlist that does not
+    load, a picture with no frame rate to count an audio delay in.
     """
     jobs = []
     for media in files:
@@ -74,12 +81,19 @@ def plan(
         if not media.exists():
             raise ValueError(f"no file at {media}")
         take = load_take(media, rigs, rig)
+        try:
+            check_chain(take.chain, rnnoise_models)
+        except ValueError as error:
+            raise ValueError(f"{media.name}: {error}") from None
         chosen = None
         if bleep:
             chosen = wordlist or take.censor.wordlist or default_wordlist
             WordList.from_file(chosen)
         keep = keep_temp / take.name if keep_temp else None
-        jobs.append(Job(take, media, output_path(media), chosen, model, rnnoise_models, keep))
+        jobs.append(Job(
+            take, media, output_path(media), chosen, model, rnnoise_models, keep,
+            audio_delay_s=_audio_delay_s(take, media),
+        ))
 
     if keep_temp:
         names = [job.take.name for job in jobs]
@@ -90,6 +104,28 @@ def plan(
                 f"{', '.join(doubled)} is given more than once"
             )
     return jobs
+
+
+def _is_wav(media: Path) -> bool:
+    return media.suffix.lower() == ".wav"
+
+
+def _audio_delay_s(take: Take, media: Path) -> float:
+    """The take's audio delay in seconds; zero where no delay applies.
+
+    A .wav has no picture to delay the audio against, and prep says so when it
+    gets there. Any other file has to have a picture with a frame rate.
+    """
+    frames = take.audio_delay_frames
+    if not frames or _is_wav(media):
+        return 0.0
+    try:
+        return frames / ffmpeg.frame_rate(media)
+    except ValueError as error:
+        raise ValueError(
+            f"{media.name}: audio_delay_frames = {frames} counts frames of a "
+            f"picture, and {error}"
+        ) from None
 
 
 @contextmanager
@@ -121,7 +157,7 @@ def prep_one(job: Job) -> Path:
         write_sidecar(work / "audio_analysis.toml", [result])
 
         frames = job.take.audio_delay_frames
-        if job.media.suffix.lower() == ".wav":
+        if _is_wav(job.media):
             if frames:
                 report(
                     f"{name:6} audio_delay_frames = {frames} not applied: "
@@ -129,11 +165,13 @@ def prep_one(job: Job) -> Path:
                 )
             shutil.copyfile(audio, job.output)
         else:
-            delay = frames / ffmpeg.frame_rate(job.media) if frames else 0.0
             if frames:
-                report(f"{name:6} audio delayed {frames} frame(s), {delay * 1000:+.1f} ms")
+                report(
+                    f"{name:6} audio delayed {frames} frame(s), "
+                    f"{job.audio_delay_s * 1000:+.1f} ms"
+                )
             ffmpeg.run(ffmpeg.encode_video_command(
-                job.media, audio, job.output, audio_delay_s=delay
+                job.media, audio, job.output, audio_delay_s=job.audio_delay_s
             ))
     # Metered as written: this is the file the NLE gets.
     delivered = measure(job.output)

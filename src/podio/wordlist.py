@@ -24,6 +24,26 @@ class Entry:
     tokens: Tuple[str, ...]  # normalized token(s); >1 means a phrase
 
 
+WORDLIST_KEYS = {"terms", "allowlist"}
+
+
+def _words(data: dict, key: str) -> List[str]:
+    """The list of strings under `key`, empty when the key is not there."""
+    words = data.get(key, [])
+    if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
+        raise ValueError(f"{key} must be a list of words in quotes")
+    return words
+
+
+def _tokens(term: str, key: str) -> Tuple[str, ...]:
+    """A term as its normalized words. An empty token would match every
+    stray dash the ASR hears, so a term that yields one is refused."""
+    tokens = tuple(normalize(word) for word in term.split())
+    if not tokens or "" in tokens:
+        raise ValueError(f"{key}: {term!r} has a word with no letters or digits")
+    return tokens
+
+
 class WordList:
     """A loaded wordlist: exact terms, multi-word phrases, and an allowlist."""
 
@@ -35,22 +55,44 @@ class WordList:
 
     @classmethod
     def from_dict(cls, data: dict) -> "WordList":
-        allowlist = {normalize(w) for w in data.get("allowlist", [])}
+        """A wordlist from its parsed TOML. Raises ValueError for anything
+        that would leave it censoring something other than what was written:
+        a misspelled key, a string where a list goes, a term with no letters.
+        """
+        unknown = sorted(set(data) - WORDLIST_KEYS)
+        if unknown:
+            raise ValueError(
+                f"unknown setting {', '.join(unknown)}; "
+                f"expected {', '.join(sorted(WORDLIST_KEYS))}"
+            )
+        if "terms" not in data:
+            raise ValueError("no terms: a wordlist lists the terms to censor")
+        allowlist = {
+            token
+            for word in _words(data, "allowlist")
+            for token in _tokens(word, "allowlist")
+        }
         exact: dict = {}
         phrases: List[Entry] = []
-        for term in data.get("terms", []):
-            tokens = tuple(normalize(t) for t in term.split())
-            entry = Entry(term=term, tokens=tokens)
-            if len(tokens) > 1:
+        for term in _words(data, "terms"):
+            entry = Entry(term=term, tokens=_tokens(term, "terms"))
+            if len(entry.tokens) > 1:
                 phrases.append(entry)
             else:
-                exact[tokens[0]] = entry
+                exact[entry.tokens[0]] = entry
         return cls(exact, phrases, allowlist)
 
     @classmethod
     def from_file(cls, path) -> "WordList":
-        with Path(path).open("rb") as f:
-            return cls.from_dict(tomllib.load(f))
+        """The wordlist in the TOML file at `path`. Raises ValueError, naming
+        the file, when it cannot be read as one."""
+        try:
+            with Path(path).open("rb") as f:
+                return cls.from_dict(tomllib.load(f))
+        except FileNotFoundError:
+            raise ValueError(f"no wordlist at {path}") from None
+        except ValueError as error:  # a TOML error is one too
+            raise ValueError(f"{path}: {error}") from None
 
     def match_at(self, norms: Sequence[str], i: int) -> Tuple[Optional[Entry], int]:
         """Return (entry, length) for the longest match starting at index i.
