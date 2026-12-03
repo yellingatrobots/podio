@@ -49,6 +49,17 @@ def test_rnnoise_says_which_model_file_is_missing(tmp_path):
         stage.filter(IAN, tmp_path)
 
 
+def test_rnnoise_names_the_option_that_the_command_line_has(tmp_path):
+    from podio.cli import build_parser
+
+    stage = build_stage({"name": "rnnoise", "model": "lq"})
+    with pytest.raises(ValueError) as failure:
+        stage.filter(IAN, tmp_path)
+    (option,) = [word for word in str(failure.value).split() if word.startswith("--")]
+    args = build_parser().parse_args(["prep", "x.wav", option, str(tmp_path)])
+    assert args.models == tmp_path
+
+
 def test_eq_emits_one_equalizer_per_band():
     got = filter_for(
         {"name": "eq", "bands": [{"f": 250, "width": 1.0, "gain_db": -2.5}]}
@@ -101,3 +112,37 @@ def test_disabled_stages_are_absent_from_the_chain():
 
 def test_a_chain_with_nothing_enabled_is_empty():
     assert chain_of([{"name": "highpass", "enabled": False}]) == ""
+
+
+def test_a_chain_is_checked_without_a_measurement(tmp_path):
+    """What can stop a chain being built is known before the take is read."""
+    from podio.stages import check_chain
+
+    check_chain([{"name": "gate"}, {"name": "rnnoise", "enabled": False}], tmp_path)
+    with pytest.raises(ValueError, match="no RNNoise model"):
+        check_chain([{"name": "rnnoise", "enabled": True}], tmp_path)
+
+
+@pytest.mark.parametrize("spec, complaint", [
+    ({"name": "gate", "threshold_db": "flor+12"}, "threshold_db: unknown reference 'flor'"),
+    ({"name": "gate", "ratio": 0.5}, "ratio"),
+    ({"name": "gate", "range_db": 6}, "range_db"),
+    ({"name": "compressor", "threshold_db": 3}, "threshold_db"),
+    ({"name": "compressor", "attack_ms": 0}, "attack_ms"),
+    ({"name": "eq", "bands": [{"f": -5, "gain_db": 1}]}, r"bands\.0\.f"),
+    ({"name": "deesser", "frequency": 1.5}, "frequency"),
+])
+def test_a_value_ffmpeg_would_refuse_is_refused_when_the_stage_is_built(
+    spec, complaint
+):
+    with pytest.raises(ValueError, match=f"stage {spec['name']}: .*{complaint}"):
+        build_stage(spec)
+
+
+def test_a_stage_error_is_one_line_and_carries_no_link():
+    with pytest.raises(ValueError) as failure:
+        build_stage({"name": "gate", "thresold_db": -40, "ratio": 0})
+    message = str(failure.value)
+    assert "\n" not in message
+    assert "pydantic" not in message
+    assert "unknown setting thresold_db" in message and "ratio" in message

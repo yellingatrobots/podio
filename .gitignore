@@ -9,6 +9,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
 
 # audio — takes and renders live outside version control
@@ -25,8 +26,9 @@ venv/
 
 # outputs
 manifest*.json
-*.transcript.json
-audio.analysis.toml
+*_manifest.json
+*_transcript.json
+audio_analysis.toml
 
 # rnnoise models
 *.rnnn

@@ -29,7 +29,6 @@ podio bumper intro.wav         # record a bumper
 The video editor does the synchronization and the cuts. Export a `.mov` with
 PCM audio from it. Then the AAC of the master is the only lossy encode of the
 audio. Refer to
-[ADR 0005](docs/adr/0005-takes-leave-podio-at-delivery-loudness.md) and
 [ADR 0006](docs/adr/0006-podio-masters-the-nle-export.md).
 
 ## Documents
@@ -54,9 +53,11 @@ same packages. Nix supplies only the interpreter, ffmpeg, and the tools.
 Refer to [ADR 0004](docs/adr/0004-uv-lock-is-the-dependency-source.md).
 
 ```sh
-nix develop            # ffmpeg, just, uv, python and the dependencies
+nix develop            # ffmpeg, just, uv, ruff, python and the dependencies
 just                   # shows the tasks
 just test              # does the tests
+just lint              # examines the source with ruff
+nix flake check        # the tests, ruff, and the installed program
 ```
 
 In the shell, `podio` is an editable installation of `src/`, thus `podio`
@@ -71,7 +72,7 @@ To add a dependency, do `uv add NAME` in the shell. uv changes `pyproject.toml`
 and `uv.lock`, and direnv builds the shell again. If a Linux build then stops
 because a `.so` library is not there, add the library to `fixups` in `flake.nix`.
 
-The justfile has only the tasks of the repository (`test`, `install`,
+The justfile has only the tasks of the repository (`test`, `lint`, `install`,
 `censor`). Its recipes operate in the repository. For an episode, use `podio`.
 
 `nix run` needs no clone, and the directory of the episode is independent of
@@ -175,6 +176,16 @@ network.
   Then each file goes through its own process, and a failure of one file does
   not stop the other files. The intermediate files are in a temporary
   directory.
+- **All the settings are examined first.** Before `prep` starts, it reads the
+  rig, the `audio.toml` and the word list of each file, and it makes each
+  stage. An unknown key, a value that ffmpeg does not accept, or an RNNoise
+  model that is not there stops the command before the first file.
+- **A complete file or no file.** podio writes an output file with a temporary
+  name and gives it its name only when it is complete. A failure does not
+  leave a part of a file.
+- **The audio stays in the pipe.** The tone step sends the take from one
+  ffmpeg process to a second one in small blocks. podio does not hold a full
+  take in memory, and the number of channels does not change.
 - **The version is in one file.** `src/podio/__init__.py` holds `__version__`,
   and hatchling and `flake.nix` read it from there.
 
@@ -196,8 +207,6 @@ went from −58.8 dB to −93.3 dB. This episode used the earlier working level 
 
 - podio has no phonetic protection for the words that the ASR does not identify
   correctly. This is the primary risk of a missed word.
-- The censored output has one channel. podio mixes a two-channel source to one
-  channel.
 
 ## License
 

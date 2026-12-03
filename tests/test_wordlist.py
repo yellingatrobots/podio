@@ -1,3 +1,5 @@
+import pytest
+
 from podio import cli
 from podio.manifest import Word
 from podio.wordlist import WordList, find_spans
@@ -64,3 +66,49 @@ def test_the_shipped_wordlist_loads_and_respects_its_allowlist():
 
     assert [s.term for s in find_spans(words("oh", "shit"), wordlist)] == ["shit"]
     assert find_spans(words("the", "class", "cockpit"), wordlist) == []
+
+
+@pytest.mark.parametrize("form", [
+    "fucks", "fuckers", "motherfuckers", "motherfucking", "assholes", "shitty",
+    "bullshit",
+])
+def test_the_shipped_wordlist_has_the_other_forms_of_its_words(form):
+    """Whole-word matching finds only the forms that are listed."""
+    wordlist = WordList.from_file(cli.WORDLIST)
+    assert [s.term for s in find_spans(words("oh", form.capitalize() + ","), wordlist)] == [form]
+
+
+# A wordlist that loads but censors something other than what was written is
+# worse than one that does not load: prep reports "0 spans" and looks done.
+
+
+@pytest.mark.parametrize("data, complaint", [
+    ({"term": ["fuck"]}, "unknown setting term"),
+    ({"allowlist": ["class"]}, "no terms"),
+    ({"terms": "fuck"}, "terms must be a list"),
+    ({"terms": ["fuck", 7]}, "terms must be a list"),
+    ({"terms": ["!!!"]}, "no letters"),
+    ({"terms": [""]}, "no letters"),
+    ({"terms": ["son of a -"]}, "no letters"),
+    ({"terms": ["fuck"], "allowlist": "class"}, "allowlist must be a list"),
+    ({"terms": ["fuck"], "allowlist": ["..."]}, "no letters"),
+])
+def test_a_wordlist_that_would_not_censor_what_it_says_is_refused(data, complaint):
+    with pytest.raises(ValueError, match=complaint):
+        WordList.from_dict(data)
+
+
+def test_an_empty_list_of_terms_is_a_wordlist_that_censors_nothing():
+    assert find_spans(words("oh", "fuck"), WordList.from_dict({"terms": []})) == []
+
+
+def test_a_wordlist_file_that_cannot_be_read_as_one_names_the_file(tmp_path):
+    path = tmp_path / "words.toml"
+    with pytest.raises(ValueError, match="no wordlist at .*words.toml"):
+        WordList.from_file(path)
+    path.write_text('term = ["fuck"]\n')
+    with pytest.raises(ValueError, match="words.toml: unknown setting term"):
+        WordList.from_file(path)
+    path.write_text("terms = [\n")
+    with pytest.raises(ValueError, match="words.toml: "):
+        WordList.from_file(path)

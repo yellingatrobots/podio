@@ -9,21 +9,30 @@
 
 allowlist = ["class", "assassin", "cockpit", "shiitake"]
 
+# Each form of a word is its own term: matching is whole-word, so "fuck" does
+# not find "fucks".
 terms = [
   "dipshit",
   "dipshits",
   "fuck",
+  "fucks",
   "fucking",
   "fucked",
   "fucker",
+  "fuckers",
   "motherfucker",
+  "motherfuckers",
   "motherfucked",
+  "motherfucking",
   "shit",
   "shits",
   "shit's",
   "shitbird",
   "shitting",
+  "shitty",
+  "bullshit",
   "cunt",
   "cocksucker",
   "asshole",
+  "assholes",
 ]

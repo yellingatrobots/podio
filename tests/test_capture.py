@@ -231,3 +231,69 @@ def test_record_command_does_not_overwrite_behind_your_back():
     """A recording is the one thing podio makes that it cannot make again, so
     `-y` here would be a way to lose a bumper to a repeated command."""
     assert "-y" not in record_command(OPENAL, "RØDE PodMic USB", "bumper.wav")
+
+
+def test_record_command_writes_over_a_recording_only_when_told_to():
+    """With --force, ffmpeg must not ask again: its question would come up on
+    the terminal where q is the only key that is expected."""
+    cmd = record_command(OPENAL, "RØDE PodMic USB", "bumper.wav", overwrite=True)
+    assert "-y" in cmd[:cmd.index("-i")]
+
+
+@pytest.fixture
+def microphone(monkeypatch):
+    """One OpenAL device, and an ffmpeg that records what it was asked to do."""
+    from podio import capture, ffmpeg
+
+    ran: dict = {"status": 0, "writes": None}
+
+    def attach(command):
+        ran["command"] = command
+        if ran["writes"] is not None:
+            open(command[-1], "wb").write(ran["writes"])
+        return ran["status"]
+
+    monkeypatch.setattr(
+        capture, "discover", lambda: (OPENAL, [Device(0, "PodMic", "PodMic", True)])
+    )
+    monkeypatch.setattr(ffmpeg, "attach", attach)
+    return ran
+
+
+def test_bumper_reports_a_recording_that_ffmpeg_made(tmp_path, microphone, capsys):
+    from podio.cli import main
+
+    microphone["writes"] = b"RIFF"
+    out = tmp_path / "intro.wav"
+
+    assert main(["bumper", str(out)]) == 0
+    assert "-y" not in microphone["command"]
+    assert f"wrote {out}" in capsys.readouterr().out
+
+
+def test_bumper_keeps_an_existing_file_unless_forced(tmp_path, microphone):
+    from podio.cli import main
+
+    out = tmp_path / "intro.wav"
+    out.write_bytes(b"the first take")
+
+    assert main(["bumper", str(out)]) == 1
+    assert "command" not in microphone
+    assert out.read_bytes() == b"the first take"
+
+
+def test_bumper_does_not_call_a_failed_recording_written(tmp_path, microphone, capsys):
+    """Forced over a file that was there, a failed ffmpeg leaves a file on
+    disk. The exit status, not the file, says whether there is a recording."""
+    from podio.cli import main
+
+    out = tmp_path / "intro.wav"
+    out.write_bytes(b"the first take")
+    microphone["status"] = 1
+
+    assert main(["bumper", "--force", str(out)]) == 1
+
+    assert "-y" in microphone["command"]
+    captured = capsys.readouterr()
+    assert "wrote" not in captured.out
+    assert "not a finished recording" in captured.err

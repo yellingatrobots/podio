@@ -1,5 +1,5 @@
-from podio.manifest import CensorSpan
 from podio.adjust import adjust_spans
+from podio.manifest import CensorSpan
 
 
 def span(start, end, term="fuck"):
@@ -38,3 +38,35 @@ def test_merged_span_joins_both_words_and_takes_min_confidence():
     assert out.term == "fuck shit"
     assert out.source_text == "Fucking shit"
     assert out.confidence == 0.6
+
+
+def test_spans_that_touch_merge_so_the_tone_does_not_restart_between_them():
+    out = adjust_spans([span(1.0, 2.0), span(2.0, 3.0)], inset=0.0)
+    assert [(s.start, s.end) for s in out] == [(1.0, 3.0)]
+
+
+def test_adjusted_spans_are_in_order_and_never_overlap_or_touch():
+    """Property, over seeded random spans: whatever comes in, what goes out is
+    sorted, disjoint, and covers exactly the frames the inset spans covered."""
+    import itertools
+    import random
+
+    rng = random.Random(1234)
+    for _ in range(300):
+        spans = []
+        for _ in range(rng.randrange(0, 9)):
+            start = rng.randrange(0, 400) / 10
+            spans.append(span(start, start + rng.randrange(0, 60) / 10))
+        inset = rng.choice([0.0, 0.05, 0.3])
+
+        out = adjust_spans(spans, inset=inset)
+
+        assert all(s.start < s.end for s in out)
+        assert all(a.end < b.start for a, b in itertools.pairwise(out))
+        ticks = [t / 20 for t in range(0, 1000)]
+        kept = [(s.start + inset, s.end - inset) for s in spans
+                if s.end - inset > s.start + inset]
+        for tick in ticks:
+            before = any(a <= tick <= b for a, b in kept)
+            after = any(s.start <= tick <= s.end for s in out)
+            assert before == after

@@ -58,3 +58,15 @@ packages = ["src/podio"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+# Lint only, no formatter. `just lint` runs it, and so does `nix flake check`.
+# Ruff comes from nixpkgs, in the dev shell: its PyPI wheel does not run on
+# NixOS, so it is not in the dev dependency group.
+[tool.ruff]
+target-version = "py312"
+src = ["src"]
+
+# Named, not ruff's defaults: the defaults change with the version of ruff,
+# and the version follows flake.lock.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "ISC", "PLW", "FURB"]

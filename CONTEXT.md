@@ -26,16 +26,17 @@ beside the takes.
 _Avoid_: sting, ident, jingle, clip, intro
 
 **Capture Device**:
-A microphone, as ffmpeg addresses it — always through OpenAL, on every platform,
-because it is the one capture path that does not drop buffers. Identified by
-name; the numbers `podio devices` prints are positions in a listing that changes
+A microphone, as ffmpeg addresses it — through OpenAL on every platform,
+because it is the one capture path that does not drop buffers; on Linux, through
+pulse or alsa only when OpenAL finds no device. Identified by name; the numbers `podio devices` prints are positions in a listing that changes
 as devices come and go, so a name is what can be written down.
 _Avoid_: input, source, mic, interface, channel
 
 **Rig**:
 A speaker's stable recording setup — the microphone and its consistent tonal
-consequences, and the camera's audio delay. Belongs to the speaker across episodes, and is deliberately
-distinct from the conditions a take was recorded under.
+consequences, and the camera's audio delay. Belongs to the speaker across
+episodes, and is deliberately distinct from the conditions a take was recorded
+under.
 _Avoid_: profile, preset, setup
 
 **Audio Delay**:
@@ -62,14 +63,16 @@ censored. An intermediate.
 _Avoid_: clean track, processed file, mixed
 
 **Censored Take**:
-A cleaned take with every span in its manifest replaced by the tone. An
-intermediate: prep puts it back into the source's container.
+A cleaned take with every span in its manifest replaced by the tone, the tone
+crossed over with the take at each edge. It has the channels of the cleaned
+take. An intermediate: prep puts it back into the source's container.
 _Avoid_: final, master, bleeped file
 
 **Prepped Take**:
 What prep writes: `NAME_prepped.mov` for a video, its picture copied and its
 audio 24-bit PCM, or `NAME_prepped.wav`. The file that goes to the NLE
-timeline.
+timeline. As long as its picture, and it carries a comment that says whether
+it was bleeped.
 _Avoid_: final, master, output
 
 **Export**:
@@ -91,10 +94,10 @@ evens out one speaker against another, which no rig can see.
 _Avoid_: glue, mix compressor, limiter
 
 **Stage**:
-One named step in the pass, carrying its own parameters. Most transform audio
-and can be switched off without disturbing the others. Those that write or read
-a manifest cannot: switching off the stage that writes one leaves whatever reads
-it with nothing — or, worse, with a stale one left over from a previous run.
+One named step of a chain, carrying its own parameters: a highpass, a gate, a
+compressor. Each transforms audio and can be switched off without disturbing
+the others. Detection and the bleep are steps of prep, not stages: no rig
+lists them, and `--no-bleep` is what leaves them out.
 _Avoid_: step, filter, effect, phase
 
 **Chain**:
@@ -135,7 +138,8 @@ _Avoid_: blocklist, dictionary, banned words, filter
 **Span**:
 One region of a take to be censored — a start and an end, with the term that
 matched, the surrounding text, and the confidence it was heard with. Timed
-against the take, so it survives being reviewed and edited by hand.
+against the take, so it survives being reviewed and edited by hand. Spans
+that overlap or touch are one span.
 _Avoid_: region, segment, cut, mute, hit
 
 **Manifest**:

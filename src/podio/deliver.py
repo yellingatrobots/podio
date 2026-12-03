@@ -26,8 +26,11 @@ class Loudness:
 
 @dataclass(frozen=True)
 class Leveled:
+    #: The gain of the render that was kept: the one `rendered` meters.
     gain_db: float
     rendered: Loudness
+    #: False when the passes ran out before the render came to the target.
+    settled: bool
 
 
 def measure(path: Path) -> Loudness:
@@ -41,13 +44,27 @@ def level(source: Path, measured: Loudness, destination: Path) -> Leveled:
     just metered it on the way past.
     """
     gain = delivery_gain(measured.integrated_lufs)
-    for _ in range(MAX_PASSES):
-        rendered = Loudness(
-            *ffmpeg.parse_loudness(
-                ffmpeg.run(ffmpeg.level_command(source, gain, destination))
-            )
-        )
-        if delivery_settled(rendered.integrated_lufs):
-            break
+    rendered = _render(source, gain, destination)
+    passes = 1
+    while not delivery_settled(rendered.integrated_lufs) and passes < MAX_PASSES:
         gain += TARGET_LUFS - rendered.integrated_lufs
-    return Leveled(gain, rendered)
+        rendered = _render(source, gain, destination)
+        passes += 1
+    assert passes <= MAX_PASSES
+    return Leveled(gain, rendered, delivery_settled(rendered.integrated_lufs))
+
+
+def _render(source: Path, gain_db: float, destination: Path) -> Loudness:
+    return Loudness(*ffmpeg.parse_loudness(
+        ffmpeg.run(ffmpeg.level_command(source, gain_db, destination))
+    ))
+
+
+def unsettled(leveled: Leveled) -> str:
+    """What to say of a render that the passes ran out on."""
+    assert not leveled.settled
+    return (
+        f"leveling did not settle in {MAX_PASSES} passes: "
+        f"I {leveled.rendered.integrated_lufs:.1f} LUFS at {leveled.gain_db:+.1f} dB, "
+        f"target {TARGET_LUFS:g} LUFS"
+    )

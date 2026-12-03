@@ -4,13 +4,15 @@ Cleaning is three passes. The middle one is the only expensive one: ebur128
 meters while passing audio through, so the chain runs once rather than twice.
 """
 
+import io
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import wave
-from array import array
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from .levels import LIMITER_CEILING_DB, db_to_linear
@@ -38,6 +40,8 @@ INTEGRATED = re.compile(r"^\s+I:\s*(-?[\d.]+) LUFS", re.MULTILINE)
 TRUE_PEAK = re.compile(r"^\s+Peak:\s*(-?[\d.]+) dBFS", re.MULTILINE)
 #: "Stream #0:0...: Video: h264 ..., 29.97 fps, 29.97 tbr, ..."
 FRAME_RATE = re.compile(r"Stream #.*: Video: .*?, ([\d.]+) fps")
+#: A video stream that is not cover art, which ffmpeg marks "(attached pic)".
+PICTURE = re.compile(r"Stream #.*: Video: (?!.*\(attached pic\))")
 #: Containers that hold PCM, so a finished WAV can be muxed in untouched. MP4
 #: is not one of them in any player worth relying on.
 PCM_CONTAINERS = {".mov", ".mkv"}
@@ -47,6 +51,16 @@ OVERSAMPLED_RATE = 4 * WORKING_RATE
 #: The audio of a mastered video: the one lossy encode an episode gets from
 #: podio. Transparent for speech.
 VIDEO_AUDIO_BITRATE = "192k"
+#: Bytes in one sample of the splice: 32-bit, see `decode_command`.
+SAMPLE_BYTES = 4
+#: Frames passed from the decoder to the encoder at a time: a little over a
+#: second. Small beside a take, and large enough that the hand-over is not
+#: what the splice waits on.
+SPLICE_CHUNK_FRAMES = 65_536
+#: The one audio stream podio reads from a file. Every pass names it, so that
+#: the stream that is measured is the stream that is rendered: left to itself
+#: ffmpeg picks the stream with the most channels, which need not be the first.
+FIRST_AUDIO = ("-map", "0:a:0")
 
 
 def executable() -> str:
@@ -105,8 +119,7 @@ def parse_frame_rate(output: str) -> float:
 
 
 def frame_rate(video: Path) -> float:
-    # With no output named, ffmpeg describes its input and then fails.
-    return parse_frame_rate(probe([executable(), "-hide_banner", "-i", str(video)]))
+    return parse_frame_rate(describe(video))
 
 
 def _base(source: Path) -> list[str]:
@@ -121,6 +134,9 @@ def analyse_command(source: Path) -> list[str]:
     percentile over the windows, and a short window would move the estimate.
     It also measures the audio the chain will actually see, which is what the
     thresholds resolved from this floor are applied to.
+
+    Only the first audio stream is mapped. With no map, ffmpeg hands the null
+    muxer the picture too, and decodes every frame of it to throw away.
     """
     chain = _filters(
         f"aresample={WORKING_RATE}",
@@ -128,7 +144,7 @@ def analyse_command(source: Path) -> list[str]:
         "astats=metadata=1:reset=1",
         "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
     )
-    return _base(source) + ["-af", chain, "-f", "null", "-"]
+    return _base(source) + [*FIRST_AUDIO, "-af", chain, "-f", "null", "-"]
 
 
 def render_command(source: Path, chain: str, destination: Path) -> list[str]:
@@ -139,6 +155,7 @@ def render_command(source: Path, chain: str, destination: Path) -> list[str]:
     an invariant of the pass and not something a chain can opt out of.
     """
     return _base(source) + [
+        *FIRST_AUDIO,
         "-af",
         _filters(f"aresample={WORKING_RATE}", chain, "ebur128=peak=true"),
         "-c:a",
@@ -167,46 +184,70 @@ def normalize(source, destination, *, rate: int = ASR_RATE) -> Path:
     return Path(destination)
 
 
-def decode_command(source: Path, destination: Path) -> list[str]:
-    """Decode `source` to mono 32-bit WAV at its own sample rate.
+def audio_shape_command(source: Path) -> list[str]:
+    """A sliver of `source` as WAV on stdout; its header carries the shape."""
+    return [
+        executable(), "-v", "error", "-i", str(source), *FIRST_AUDIO,
+        "-t", "0.05", "-c:a", "pcm_s16le", "-f", "wav", "-",
+    ]
+
+
+def audio_shape(source) -> tuple[int, int]:
+    """The (sample rate, channels) of `source`'s first audio stream.
+
+    Read from a WAV header ffmpeg writes rather than from the text it prints:
+    a channel count is a number there, and a layout name here.
+    """
+    header = _execute(audio_shape_command(Path(source))).stdout
+    try:
+        with wave.open(io.BytesIO(header), "rb") as described:
+            return described.getframerate(), described.getnchannels()
+    except (wave.Error, EOFError) as error:
+        raise RuntimeError(f"ffmpeg decoded no audio from {source}: {error}") from error
+
+
+def decode_command(source: Path) -> list[str]:
+    """Decode `source` to raw 32-bit samples on stdout, rate and channels kept.
 
     32-bit because a cleaned take is 24-bit and Python's ``array`` has no
     three-byte type; s32 is the smallest that holds a 24-bit sample without
     loss, and ffmpeg converts back down on the way out.
     """
     return [
-        executable(), "-y", "-i", str(source),
-        "-ac", "1", "-c:a", "pcm_s32le", "-f", "wav", str(destination),
+        executable(), "-v", "error", "-i", str(source), *FIRST_AUDIO,
+        "-c:a", "pcm_s32le", "-f", "s32le", "-",
     ]
 
 
-def _splice_input(sample_rate: int) -> list[str]:
+def _splice_input(sample_rate: int, channels: int) -> list[str]:
     """Args for reading a spliced take off stdin.
 
-    The splice arrives as the raw bytes of a mono 32-bit ``array``, which is
+    The splice arrives as the raw bytes of a 32-bit ``array``, which is
     native-endian; every platform podio runs on is little-endian, so ``s32le``
     describes it. Feeding it in saves writing a full-length intermediate WAV and
     reading it back — an hour-long take is about half a gigabyte each way.
     """
-    return ["-f", "s32le", "-ar", str(sample_rate), "-ac", "1", "-i", "-"]
+    return ["-f", "s32le", "-ar", str(sample_rate), "-ac", str(channels), "-i", "-"]
 
 
-def write_pcm_command(sample_rate: int, destination: Path) -> list[str]:
+def write_pcm_command(sample_rate: int, destination: Path, *, channels: int) -> list[str]:
     """Read the splice on stdin, write it at 24-bit — the depth a take arrives at."""
     return [
         executable(), "-y",
-        *_splice_input(sample_rate),
+        *_splice_input(sample_rate, channels),
         "-c:a", "pcm_s24le",
         str(destination),
     ]
 
 
-def mux_pcm_command(source: Path, sample_rate: int, destination: Path) -> list[str]:
+def mux_pcm_command(
+    source: Path, sample_rate: int, destination: Path, *, channels: int
+) -> list[str]:
     """Read the splice on stdin, put it over `source`'s video."""
     return [
         executable(), "-y",
         "-i", str(source),
-        *_splice_input(sample_rate),
+        *_splice_input(sample_rate, channels),
         "-map", "0:v?", "-map", "1:a",
         "-c:v", "copy", "-c:a", _audio_codec(destination),
         "-shortest",
@@ -214,42 +255,68 @@ def mux_pcm_command(source: Path, sample_rate: int, destination: Path) -> list[s
     ]
 
 
-def write_pcm(samples, sample_rate: int, destination) -> Path:
-    """Write a spliced take straight to `destination` at 24-bit."""
-    _execute(write_pcm_command(sample_rate, Path(destination)), samples.tobytes())
-    return Path(destination)
+def decode_chunks(source, *, frame_bytes: int) -> Iterator[bytes]:
+    """`source`'s first audio stream as raw 32-bit samples, a chunk at a time.
 
-
-def mux_pcm(source, samples, sample_rate: int, destination) -> Path:
-    """Put a spliced take over `source`'s video, copying the picture through."""
-    _execute(
-        mux_pcm_command(Path(source), sample_rate, Path(destination)),
-        samples.tobytes(),
-    )
-    return Path(destination)
-
-
-def decode_pcm(source) -> tuple[int, array]:
-    """Decode `source` to mono 32-bit PCM; return (sample_rate, samples).
-
-    Native rate, not the ASR downsample — this is the audio that gets bleeped
-    and written back out, so it keeps the quality it arrived with.
+    Every chunk is a whole number of frames. A take is never held in memory:
+    an hour of it is most of a gigabyte, and prep runs several at once.
     """
-    with tempfile.TemporaryDirectory() as tmp:
-        decoded = Path(tmp) / "decoded.wav"
-        _execute(decode_command(Path(source), decoded))
-        with wave.open(str(decoded), "rb") as w:
-            sample_rate = w.getframerate()
-            raw = w.readframes(w.getnframes())
-    samples = array("i")
-    if samples.itemsize != 4:
-        raise RuntimeError(f"expected 4-byte ints, got {samples.itemsize}")
-    samples.frombytes(raw)
-    return sample_rate, samples
+    assert frame_bytes > 0
+    assert frame_bytes % SAMPLE_BYTES == 0
+    command = decode_command(Path(source))
+    with tempfile.TemporaryFile() as errors:
+        process = _start(subprocess.Popen, command, stdout=subprocess.PIPE, stderr=errors)
+        assert process.stdout is not None
+        try:
+            while chunk := process.stdout.read(SPLICE_CHUNK_FRAMES * frame_bytes):
+                # A read is short only at the end, so only the end can be torn.
+                if len(chunk) % frame_bytes:
+                    raise RuntimeError(f"ffmpeg stopped inside a frame of {source}")
+                yield chunk
+            if process.wait() != 0:
+                raise RuntimeError(_failure(command, errors))
+        finally:
+            process.stdout.close()
+            _stop(process)
+
+
+def feed(command: list[str], chunks: Iterable[bytes]) -> None:
+    """Run ffmpeg, writing `chunks` to its stdin as they are produced."""
+    with tempfile.TemporaryFile() as errors:
+        process = _start(
+            subprocess.Popen, command,
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors,
+        )
+        assert process.stdin is not None
+        try:
+            try:
+                for chunk in chunks:
+                    process.stdin.write(chunk)
+                process.stdin.close()
+            except BrokenPipeError:
+                # ffmpeg stopped reading. -shortest does that when the picture
+                # ends first; otherwise its exit status below says why.
+                pass
+            if process.wait() != 0:
+                raise RuntimeError(_failure(command, errors))
+        finally:
+            _stop(process)
+
+
+def _stop(process: subprocess.Popen) -> None:
+    """Leave no ffmpeg behind when the other end of its pipe has given up."""
+    if process.poll() is None:
+        process.kill()
+        process.wait()
+
+
+def _failure(command: list[str], errors) -> str:
+    errors.seek(0)
+    return f"ffmpeg failed:\n  {' '.join(command)}\n\n{_text(errors.read()).strip()}"
 
 
 def _audio_codec(destination: Path) -> str:
-    """What the mux can write: PCM where the container carries it, else AAC.
+    """What a video can carry: PCM where the container holds it, else AAC.
 
     A container that carries PCM keeps the audio bit-for-bit; anywhere else it
     has to be encoded, and the censored track loses a generation.
@@ -257,34 +324,10 @@ def _audio_codec(destination: Path) -> str:
     return "pcm_s24le" if Path(destination).suffix.lower() in PCM_CONTAINERS else "aac"
 
 
-def mux_command(source: Path, audio: Path, destination: Path) -> list[str]:
-    """ffmpeg args to put `audio` over `source`'s video into `destination`.
-
-    `audio` is a finished file, so a PCM container copies it rather than
-    re-encoding: it is already at the depth it should be.
-    """
-    codec = "copy" if Path(destination).suffix.lower() in PCM_CONTAINERS else "aac"
-    return [
-        executable(), "-y",
-        "-i", str(source),
-        "-i", str(audio),
-        "-map", "0:v?", "-map", "1:a",
-        "-c:v", "copy", "-c:a", codec,
-        "-shortest",
-        str(destination),
-    ]
-
-
-def mux(source, audio, destination) -> Path:
-    """Replace `source`'s audio track with `audio`, copying any video through."""
-    _execute(mux_command(Path(source), Path(audio), Path(destination)))
-    return Path(destination)
-
-
 def measure_command(source: Path) -> list[str]:
     """Meter a file's loudness and true peak, writing nothing."""
     return _base(source) + [
-        "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-",
+        *FIRST_AUDIO, "-af", "ebur128=peak=true", "-f", "null", "-",
     ]
 
 
@@ -307,38 +350,129 @@ def level_command(source: Path, gain_db: float, destination: Path) -> list[str]:
         "ebur128=peak=true",
     )
     return _base(source) + [
-        "-map", "0:a:0", "-af", chain, "-c:a", "pcm_s24le", str(destination),
+        *FIRST_AUDIO, "-af", chain, "-c:a", "pcm_s24le", str(destination),
     ]
 
 
 def encode_video_command(
-    video: Path, audio: Path, destination: Path, audio_delay_s: float = 0.0
+    video: Path,
+    audio: Path,
+    destination: Path,
+    audio_delay_s: float = 0.0,
+    *,
+    pad: bool = False,
+    comment: str | None = None,
 ) -> list[str]:
     """Put finished audio over `video`'s picture, the picture untouched.
 
     The audio stays 24-bit PCM where `destination` carries it (.mov, .mkv) and
     is encoded to AAC anywhere else. A positive `audio_delay_s` holds the audio
-    back behind silence; a negative one cuts its head. -shortest keeps the
-    result as long as the picture.
+    back behind silence; a negative one cuts its head.
+
+    -shortest ends the file with its shortest stream. With `pad`, the audio
+    runs on in silence for as long as it is asked, so the shortest stream is
+    the picture and no frame of it is lost to audio that ends first. Pad only
+    over a picture: with nothing else to end it, padded audio never ends.
     """
-    shift = []
+    filters = []
     if audio_delay_s > 0:
-        shift = ["-af", f"adelay=delays={audio_delay_s * 1000:g}:all=1"]
+        filters = [f"adelay=delays={audio_delay_s * 1000:g}:all=1"]
     elif audio_delay_s < 0:
-        shift = ["-af", f"atrim=start={-audio_delay_s:g},asetpts=PTS-STARTPTS"]
+        filters = [f"atrim=start={-audio_delay_s:g}", "asetpts=PTS-STARTPTS"]
+    if pad:
+        filters.append("apad")
     codec = _audio_codec(destination)
-    bitrate = ["-b:a", VIDEO_AUDIO_BITRATE] if codec == "aac" else []
     return [
         executable(), "-hide_banner", "-y",
         "-i", str(video),
         "-i", str(audio),
         "-map", "0:v?", "-map", "1:a", "-map_metadata", "0",
-        *shift,
-        "-c:v", "copy", "-c:a", codec, *bitrate,
+        *(["-metadata", f"comment={comment}"] if comment else []),
+        *(["-af", ",".join(filters)] if filters else []),
+        "-c:v", "copy", "-c:a", codec,
+        *(["-b:a", VIDEO_AUDIO_BITRATE] if codec == "aac" else []),
         "-movflags", "+faststart",
         "-shortest",
         str(destination),
     ]
+
+
+def parse_has_picture(output: str) -> bool:
+    """Whether ffmpeg describes a video stream that is a picture in time.
+
+    Cover art is a video stream of one frame. It is not a picture to keep
+    audio in step with, and it would end a padded file after that one frame.
+    """
+    return bool(PICTURE.search(output))
+
+
+def has_picture(source: Path) -> bool:
+    return parse_has_picture(describe(source))
+
+
+def describe(source: Path) -> str:
+    # With no output named, ffmpeg describes its input and then fails.
+    return probe([executable(), "-hide_banner", "-i", str(source)])
+
+
+def encode_video(
+    video,
+    audio,
+    destination,
+    *,
+    audio_delay_s: float = 0.0,
+    comment: str | None = None,
+) -> Path:
+    """Write `audio` over `video`'s picture, as long as the picture is."""
+    run(encode_video_command(
+        Path(video), Path(audio), Path(destination), audio_delay_s,
+        pad=has_picture(Path(video)), comment=comment,
+    ))
+    return Path(destination)
+
+
+def tag_command(audio: Path, destination: Path, comment: str) -> list[str]:
+    """Copy `audio` to `destination` sample for sample, with a comment on it."""
+    return [
+        executable(), "-hide_banner", "-y",
+        "-i", str(audio),
+        "-c:a", "copy", "-metadata", f"comment={comment}",
+        str(destination),
+    ]
+
+
+@contextmanager
+def whole(destination: Path) -> Iterator[Path]:
+    """A path to write `destination` at; it becomes `destination` only if the
+    block ends without an error.
+
+    ffmpeg writes its output as it goes, so a run that fails or is killed
+    leaves part of a file. Under the final name that part looks like a result.
+    The name written to keeps the suffix, because the suffix is how ffmpeg
+    picks the container, and is hidden, so nothing takes it for a take.
+    """
+    partial = destination.with_name(f".{destination.name}")
+    try:
+        yield partial
+        os.replace(partial, destination)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _start(starter, command: list[str], **options):
+    """Start ffmpeg with `starter`, or say plainly that there is none to start.
+
+    The only failure here that a person can fix: every other one is ffmpeg's
+    own, and ffmpeg reports it.
+    """
+    try:
+        return starter(command, **options)
+    except (FileNotFoundError, PermissionError) as error:
+        raise RuntimeError(
+            f"cannot run ffmpeg ({command[0]}: {error.strerror}); install an "
+            f"ffmpeg with the OpenAL capture device, or set ${FFMPEG_VARIABLE} "
+            f"to the path of one"
+        ) from None
 
 
 def _execute(
@@ -346,7 +480,7 @@ def _execute(
 ) -> subprocess.CompletedProcess:
     """Run ffmpeg, optionally feeding it `stdin`. Pipes stay binary; only the
     diagnostics ffmpeg writes are decoded, and never strictly."""
-    result = subprocess.run(command, input=stdin, capture_output=True)
+    result = _start(subprocess.run, command, input=stdin, capture_output=True)
     if result.returncode != 0:
         raise RuntimeError(
             f"ffmpeg failed:\n  {' '.join(command)}\n\n{_text(result.stderr).strip()}"
@@ -372,7 +506,7 @@ def probe(command: list[str]) -> str:
     the result here, so the exit status is not consulted — and which stream it
     arrives on depends on which backend answered, so both are read.
     """
-    result = subprocess.run(command, capture_output=True)
+    result = _start(subprocess.run, command, capture_output=True)
     return _text(result.stdout) + _text(result.stderr)
 
 
@@ -383,7 +517,7 @@ def attach(command: list[str]) -> int:
     end of, so ffmpeg keeps the streams: its running counter is the feedback
     that the microphone is live, and its stdin is what `q` stops it with.
     """
-    return subprocess.run(command).returncode
+    return _start(subprocess.run, command).returncode
 
 
 def run_stdout(command: list[str]) -> str:

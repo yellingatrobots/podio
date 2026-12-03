@@ -29,8 +29,8 @@ def make_export(path: Path, seconds: int = 12):
             "-f", "lavfi", "-i", f"sine=f=440:d={seconds}:sample_rate=48000",
             "-f", "lavfi", "-i", f"anoisesrc=d={seconds}:c=pink:a=0.01:r=48000",
             "-filter_complex",
-            f"[1:a]volume='if(lt(t,{half}),0.0158,0.126)':eval=frame[tone];"
-            "[tone][2:a]amix=inputs=2:normalize=0,pan=stereo|c0=c0|c1=c0[out]",
+            (f"[1:a]volume='if(lt(t,{half}),0.0158,0.126)':eval=frame[tone];"
+             "[tone][2:a]amix=inputs=2:normalize=0,pan=stereo|c0=c0|c1=c0[out]"),
             "-map", "0:v", "-map", "[out]",
             "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-c:a", "pcm_s24le", str(path),
         ],
@@ -140,4 +140,39 @@ def test_the_master_cannot_be_written_over_the_export(export):
 def test_a_file_that_is_not_media_is_an_error(tmp_path):
     (tmp_path / "episode.mov").write_bytes(b"not a video")
     assert main(["master", str(tmp_path / "episode.mov")]) == 1
-    assert not (tmp_path / "episode_mastered.mp4").exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["episode.mov"]
+
+
+def test_an_export_whose_audio_ends_first_keeps_every_frame_of_its_picture(tmp_path):
+    export = tmp_path / "episode.mov"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15:d=6",
+         "-f", "lavfi", "-i", "sine=f=440:d=4:sample_rate=48000",
+         "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-c:a", "pcm_s24le", str(export)],
+        check=True,
+    )
+
+    def frames(path: Path) -> int:
+        return int(subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+             "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip())
+
+    assert main(["master", str(export)]) == 0
+    assert frames(export) == 90
+    assert frames(export.with_name("episode_mastered.mp4")) == 90
+
+
+def test_an_export_with_no_picture_still_masters_and_ends(tmp_path):
+    """Padded audio with no picture to end it would never end."""
+    export = tmp_path / "episode.wav"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "sine=f=440:d=4:sample_rate=48000", str(export)],
+        check=True,
+    )
+
+    assert main(["master", str(export)]) == 0
+    assert streams_of(export.with_name("episode_mastered.mp4")) == ["aac,audio,1"]

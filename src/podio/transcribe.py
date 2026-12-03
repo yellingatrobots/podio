@@ -8,13 +8,20 @@ ML stack is only touched when actually transcribing.
 from __future__ import annotations
 
 import sys
-import warnings
 import threading
 import time
+import warnings
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Iterator, List, Protocol
+from typing import Protocol
 
 from .manifest import Word
+
+#: What detection runs with unless told otherwise. `base.en` is the fast
+#: model; `large-v3` hears more and takes longer.
+MODEL = "base.en"
+ASR_DEVICE = "cpu"
+LANGUAGE = "en"
 
 
 @contextmanager
@@ -50,9 +57,9 @@ def _without_torchcodec_warning() -> Iterator[None]:
     path to open — the warning fires from an import, not from a failure.
 
     It is also not fixable where podio runs: torchcodec wants FFmpeg 4-7
-    (libavutil.56-59), the flake's ffmpeg is 8 and podio parses its output,
-    and the shipped dylibs carry no LC_RPATH to find a libavutil with
-    anyway. Only this one message is filtered; everything else still surfaces.
+    (libavutil.56-59), the flake's ffmpeg is newer and podio parses its
+    output, and the shipped dylibs carry no LC_RPATH to find a libavutil
+    with anyway. Only this one message is filtered; everything else still surfaces.
     """
     with warnings.catch_warnings():
         # (?s) so . spans newlines: filterwarnings anchors its pattern at the
@@ -70,7 +77,7 @@ class Transcriber(Protocol):
     over the take, not a copy converted on the model's behalf.
     """
 
-    def transcribe(self, audio_path: str) -> List[Word]:
+    def transcribe(self, audio_path: str) -> list[Word]:
         ...
 
 
@@ -84,10 +91,10 @@ class WhisperXTranscriber:
 
     def __init__(
         self,
-        model_size: str = "base.en",
-        device: str = "cpu",
+        model_size: str = MODEL,
+        device: str = ASR_DEVICE,
         compute_type: str = "int8",
-        language: str = "en",
+        language: str = LANGUAGE,
         threads: int = 8,
     ):
         self.model_size = model_size
@@ -96,7 +103,7 @@ class WhisperXTranscriber:
         self.language = language
         self.threads = threads
 
-    def transcribe(self, audio_path: str) -> List[Word]:
+    def transcribe(self, audio_path: str) -> list[Word]:
         with _without_torchcodec_warning():
             import whisperx  # lazy: keeps torch out of the pure path
 
@@ -123,7 +130,7 @@ class WhisperXTranscriber:
                     result["segments"], align_model, meta, audio, self.device
                 )
 
-        words: List[Word] = []
+        words: list[Word] = []
         for segment in aligned["segments"]:
             for w in segment.get("words", []):
                 # Alignment can drop timestamps for non-speech tokens; skip them.

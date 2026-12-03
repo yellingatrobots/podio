@@ -65,7 +65,8 @@ def master(source: Path, output: Path, *, compress: bool) -> Mastered:
             ffmpeg.run(ffmpeg.render_command(source, chain, bus))
         ))
         leveled = level(bus, mixed, work / "mastered.wav")
-        ffmpeg.run(ffmpeg.encode_video_command(source, work / "mastered.wav", output))
+        with ffmpeg.whole(output) as written:
+            ffmpeg.encode_video(source, work / "mastered.wav", written)
     # Encoding moves the true peak; the limiter's half-dB margin should absorb
     # it, and the caller says so when it has not.
     return Mastered(exported, leveled, measure(output), output)

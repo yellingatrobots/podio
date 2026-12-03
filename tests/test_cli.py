@@ -2,8 +2,8 @@
 
 import pytest
 
-from podio import __version__
-from podio.cli import build_parser
+from podio import __version__, adjust, bleep, detect, transcribe
+from podio.cli import build_parser, main
 
 
 def test_version_prints_and_exits(capsys):
@@ -79,3 +79,81 @@ def test_master_takes_one_file_and_compresses_by_default():
     assert args.out is None
     assert args.no_compress is False
     assert build_parser().parse_args(["master", "--no-compress", "e.mov"]).no_compress
+
+
+def test_each_default_is_the_one_constant_that_prep_uses_too():
+    args = build_parser().parse_args(["debug", "detect", "ian.wav"])
+    assert args.inset == adjust.INSET_SECONDS
+    assert args.min_confidence == detect.MIN_CONFIDENCE
+    assert args.model == transcribe.MODEL
+    assert args.asr_device == transcribe.ASR_DEVICE
+    assert args.language == transcribe.LANGUAGE
+    assert build_parser().parse_args(["prep", "ian.wav"]).model == transcribe.MODEL
+    bleep_args = build_parser().parse_args(["debug", "bleep", "a.wav", "m.json"])
+    assert bleep_args.freq == bleep.TONE_HZ
+
+
+# What a person can put right is one line that starts "error:", never a
+# traceback. A fault in podio itself still raises.
+
+
+def one_error_line(capsys) -> str:
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    (line,) = [line for line in err.splitlines() if line.startswith("error: ")]
+    return line
+
+
+def test_no_ffmpeg_to_run_is_an_error_that_says_how_to_get_one(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("PODIO_FFMPEG", raising=False)
+    (tmp_path / "episode.mov").write_bytes(b"")
+
+    assert main(["master", str(tmp_path / "episode.mov")]) == 1
+    assert "PODIO_FFMPEG" in one_error_line(capsys)
+
+    assert main(["devices"]) == 1
+    assert "cannot run ffmpeg" in one_error_line(capsys)
+
+
+@pytest.mark.parametrize("manifest, complaint", [
+    (None, "No such file"),
+    ("not json", "not JSON"),
+    ("[]", "list of spans"),
+    ("{}", "list of spans"),
+    ('{"spans": [{"start": 1.0}]}', "span 1 needs a start and an end"),
+    ('{"spans": [{"start": 1, "end": 2}, {"start": "x", "end": 2}]}', "span 2 needs"),
+    ('{"spans": [3]}', "span 1 needs"),
+    ('{"spans": [{"start": 1, "end": NaN}]}', "span 1 needs"),
+])
+def test_a_manifest_that_is_not_one_is_an_error_before_anything_is_decoded(
+    tmp_path, capsys, manifest, complaint
+):
+    path = tmp_path / "m.json"
+    if manifest is not None:
+        path.write_text(manifest)
+
+    # The audio does not exist either: the manifest is what is read first.
+    assert main(["debug", "bleep", str(tmp_path / "a.wav"), str(path),
+                 "--out", str(tmp_path / "out.wav")]) == 1
+    assert complaint in one_error_line(capsys)
+    assert not (tmp_path / "out.wav").exists()
+
+
+def test_a_wordlist_that_is_not_there_is_an_error(tmp_path, capsys):
+    assert main(["debug", "detect", str(tmp_path / "a.wav"),
+                 "--wordlist", str(tmp_path / "words.toml")]) == 1
+    assert "no wordlist at" in one_error_line(capsys)
+
+
+def test_a_fault_in_podio_keeps_its_traceback(monkeypatch):
+    from podio import cli
+
+    def broken(args):
+        raise AssertionError("an invariant podio itself broke")
+
+    monkeypatch.setattr(cli, "_cmd_devices", broken)
+    with pytest.raises(AssertionError):
+        cli.main(["devices"])

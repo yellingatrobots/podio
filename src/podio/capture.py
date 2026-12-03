@@ -28,9 +28,9 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from . import ffmpeg
 from .ffmpeg import WORKING_RATE
@@ -210,15 +210,19 @@ def resolve_device(
     )
 
 
-def record_command(backend: Backend, device: str, destination) -> list[str]:
+def record_command(
+    backend: Backend, device: str, destination, *, overwrite: bool = False
+) -> list[str]:
     """Record one bumper: mono, at the working rate, 24-bit as a take would be.
 
-    No `-y`. Every other output podio writes can be rendered again from its
-    inputs; a recording cannot, so overwriting one is checked for before this
-    command is ever built.
+    No `-y` unless `overwrite`. Every other output podio writes can be
+    rendered again from its inputs; a recording cannot, so only --force may
+    write over one. With it, ffmpeg must not stop to ask a second time: its
+    question would arrive on the terminal where `q` is the only key expected.
     """
     return [
         ffmpeg.executable(), "-hide_banner",
+        *(["-y"] if overwrite else []),
         "-f", backend.format,
         *backend.input_arguments,
         "-i", device,

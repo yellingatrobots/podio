@@ -18,6 +18,7 @@ EPISODE_CONFIG = "audio.toml"
 EPISODE_KEYS = {"censor", "takes"}
 CENSOR_KEYS = {"wordlist"}
 TAKE_KEYS = {"rig", "audio_delay_frames"}
+RIG_KEYS = {"audio_delay_frames", "stage"}
 #: Take sub-tables that configure something other than a stage of the chain,
 #: and so must not be matched against the rig's stage names.
 NON_STAGE_TABLES = {"censor"}
@@ -56,11 +57,55 @@ def merge_chain(rig_chain: list[Spec], overrides: dict[str, Spec]) -> list[Spec]
     return [{**spec, **overrides.get(spec["name"], {})} for spec in rig_chain]
 
 
-def _load_censor(table: Spec, inherited: Censor, episode_dir: Path) -> Censor:
+def _load_censor(
+    table: Spec, inherited: Censor, config_path: Path, where: str
+) -> Censor:
     """Patch `inherited` with a [censor] table. Episode patches the defaults,
     a take patches the episode."""
+    _reject_unknown(table, CENSOR_KEYS, config_path, f"{where} ")
     wordlist = table.get("wordlist")
-    return Censor(wordlist=episode_dir / wordlist if wordlist else inherited.wordlist)
+    if wordlist is None:
+        return inherited
+    if not isinstance(wordlist, str) or not wordlist:
+        raise ValueError(
+            f"{config_path}: {where} wordlist must be the name of a file, "
+            f"not {wordlist!r}"
+        )
+    return Censor(wordlist=config_path.parent / wordlist)
+
+
+def _read_toml(path: Path) -> Spec:
+    try:
+        return tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def _table(tables: Spec, key: str, path: Path, where: str) -> Spec:
+    """The table `key` of `tables`, empty when it is not there."""
+    table = tables.get(key, {})
+    if not isinstance(table, dict):
+        raise ValueError(f"{path}: {where} must be a table, not {table!r}")
+    return table
+
+
+def _load_rig(rig_path: Path) -> tuple[list[Spec], Any]:
+    """A rig's chain, each stage of it checked, and its audio delay if set."""
+    rig = _read_toml(rig_path)
+    _reject_unknown(rig, RIG_KEYS, rig_path, "")
+    chain = rig.get("stage", [])
+    if not isinstance(chain, list) or not all(isinstance(s, dict) for s in chain):
+        raise ValueError(f"{rig_path}: stage must be a list of [[stage]] tables")
+    _check_stages(chain, str(rig_path))
+    return chain, rig.get("audio_delay_frames")
+
+
+def _check_stages(chain: list[Spec], where: str) -> None:
+    for spec in chain:
+        try:
+            build_stage(spec)
+        except ValueError as error:
+            raise ValueError(f"{where}: {error}") from None
 
 
 def load_take(media: Path, rigs_dir: Path, rig: str | None = None) -> Take:
@@ -74,18 +119,20 @@ def load_take(media: Path, rigs_dir: Path, rig: str | None = None) -> Take:
     name = media.stem
     directory = media.parent
     config_path = directory / EPISODE_CONFIG
-    episode = tomllib.loads(config_path.read_text()) if config_path.exists() else {}
+    episode = _read_toml(config_path) if config_path.exists() else {}
 
     _reject_unknown(episode, EPISODE_KEYS, config_path, "")
-    censor_table = episode.get("censor", {})
-    _reject_unknown(censor_table, CENSOR_KEYS, config_path, "[censor] ")
-    table = episode.get("takes", {}).get(name, {})
+    takes = _table(episode, "takes", config_path, "[takes]")
+    table = _table(takes, name, config_path, f"[takes.{name}]")
     settings = {k: v for k, v in table.items() if not isinstance(v, dict)}
     _reject_unknown(settings, TAKE_KEYS, config_path, f"[takes.{name}] ")
-    take_censor = table.get("censor", {})
-    _reject_unknown(take_censor, CENSOR_KEYS, config_path, f"[takes.{name}.censor] ")
 
     rig_name = rig or table.get("rig", name)
+    if not isinstance(rig_name, str) or not rig_name:
+        raise ValueError(
+            f"{config_path}: [takes.{name}] rig must be the name of a rig, "
+            f"not {rig_name!r}"
+        )
     rig_path = rigs_dir / f"{rig_name}.toml"
     if not rig_path.exists():
         rigs = ", ".join(sorted(p.stem for p in rigs_dir.glob("*.toml")))
@@ -98,8 +145,11 @@ def load_take(media: Path, rigs_dir: Path, rig: str | None = None) -> Take:
         k: v for k, v in table.items() if isinstance(v, dict) and k not in NON_STAGE_TABLES
     }
 
-    rig_config = tomllib.loads(rig_path.read_text())
-    delay = table.get("audio_delay_frames", rig_config.get("audio_delay_frames", 0))
+    rig_chain, rig_delay = _load_rig(rig_path)
+    chain = merge_chain(rig_chain, overrides)
+    # The rig's own stages are sound by now, so what fails here is an override.
+    _check_stages(chain, f"{config_path}: [takes.{name}]")
+    delay = table.get("audio_delay_frames", 0 if rig_delay is None else rig_delay)
     if type(delay) is not int:
         raise ValueError(
             f"audio_delay_frames for {media.name} must be a whole number of "
@@ -107,12 +157,18 @@ def load_take(media: Path, rigs_dir: Path, rig: str | None = None) -> Take:
         )
 
     wav = media.with_suffix(".wav")
-    censor = _load_censor(censor_table, Censor(), directory)
+    censor = _load_censor(
+        _table(episode, "censor", config_path, "[censor]"),
+        Censor(), config_path, "[censor]",
+    )
     return Take(
         name=name,
         source=wav if wav.exists() else media,
-        chain=merge_chain(rig_config.get("stage", []), overrides),
-        censor=_load_censor(take_censor, censor, directory),
+        chain=chain,
+        censor=_load_censor(
+            _table(table, "censor", config_path, f"[takes.{name}.censor]"),
+            censor, config_path, f"[takes.{name}.censor]",
+        ),
         audio_delay_frames=delay,
     )
 
@@ -189,7 +245,7 @@ def episode_template(media: list[Path], rigs_dir: Path) -> str:
             lines.append(f'# rig = ""   # no rig named {name}; one of: {rigs}')
             blocks.append("\n".join(lines) + "\n")
             continue
-        rig = tomllib.loads(rig_path.read_text())
+        rig = _read_toml(rig_path)
         lines += [
             f'# rig = "{name}"   # one of: {rigs}',
             f"# audio_delay_frames = {rig.get('audio_delay_frames', 0)}",

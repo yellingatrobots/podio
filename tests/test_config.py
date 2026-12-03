@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from podio.config import load_take, merge_chain
@@ -192,3 +194,55 @@ def test_a_rig_given_by_name_that_does_not_exist_is_an_error(tmp_path):
     rigs = rigs_dir(tmp_path, josh=IAN_RIG)
     with pytest.raises(ValueError, match=r"no rig 'jsoh' for intro\.wav.*josh"):
         load_take(tmp_path / "intro.wav", rigs, rig="jsoh")
+
+
+# Every setting is checked when the take is loaded, which is before any work.
+
+
+@pytest.mark.parametrize("toml, complaint", [
+    ("[takes.ian.afftdn]\nreduction = 14", r"audio\.toml: \[takes\.ian\]: stage afftdn: unknown setting reduction"),
+    ('[takes.ian.afftdn]\nnoise_floor_db = "flor"', "unknown reference 'flor'"),
+    ('[takes.ian.afftdn]\nnoise_floor_db = "floor+"', "cannot read 'floor\\+'"),
+    ("[takes.ian.afftdn]\nreduction_db = 200", "reduction_db: Input should be less than or equal to 97"),
+    ("[takes.ian.highpass]\nf = 0", "f: Input should be greater than 0"),
+    ("takes = 3", r"\[takes\] must be a table"),
+    ("[takes]\nian = 3", r"\[takes\.ian\] must be a table"),
+    ("censor = 3", r"\[censor\] must be a table"),
+    ("[censor]\nwordlist = 3", "wordlist must be the name of a file"),
+    ("[takes.ian]\nrig = 3", "rig must be the name of a rig"),
+    ("[takes.ian", r"audio\.toml: "),
+])
+def test_an_audio_toml_that_cannot_mean_what_it_says_is_an_error(
+    tmp_path, toml, complaint
+):
+    rigs = rigs_dir(tmp_path, ian=IAN_RIG)
+    (tmp_path / "audio.toml").write_text(toml)
+    with pytest.raises(ValueError, match=complaint):
+        load_take(tmp_path / "ian.mp4", rigs)
+
+
+@pytest.mark.parametrize("rig, complaint", [
+    ('[[stages]]\nname = "highpass"', "unknown setting stages"),
+    ('audio_delay_frame = 4\n[[stage]]\nname = "highpass"', "unknown setting audio_delay_frame"),
+    ('stage = "highpass"', r"stage must be a list of \[\[stage\]\] tables"),
+    ("[[stage]]\nf = 80", "unknown stage None"),
+    ('[[stage]]\nname = "compressor"\nratio = 0.5', "ian.toml: stage compressor: ratio"),
+    ('[[stage]]\nname = "deesser"\nintensity = 2', "intensity"),
+    ('[[stage]]\nname = "gate"\nthresold_db = -40', "unknown setting thresold_db"),
+])
+def test_a_rig_that_cannot_mean_what_it_says_is_an_error(tmp_path, rig, complaint):
+    rigs = rigs_dir(tmp_path, ian=rig)
+    with pytest.raises(ValueError, match=complaint):
+        load_take(tmp_path / "ian.mp4", rigs)
+
+
+def test_a_rig_with_no_stages_is_a_chain_that_only_levels(tmp_path):
+    rigs = rigs_dir(tmp_path, ian="audio_delay_frames = 2\n")
+    assert load_take(tmp_path / "ian.mp4", rigs).chain == []
+
+
+def test_every_rig_podio_ships_loads():
+    from podio.cli import RIGS
+
+    for rig in sorted(RIGS.glob("*.toml")):
+        assert load_take(Path("x") / f"{rig.stem}.mp4", RIGS).chain

@@ -88,7 +88,19 @@ podio writes one file for each input:
 | `NAME.wav` | `NAME_prepped.wav` | The audio, 24-bit, 48 kHz.                       |
 
 A prepped video is always a `.mov` file, because a `.mov` file can contain PCM
-audio. PCM audio has no loss.
+audio. PCM audio has no loss. The audio has the same number of channels as
+the source. The prepped video has all the frames of the source. If the audio
+is shorter than the picture, the end of the video has no sound.
+
+Each prepped file has a comment that tells you if podio put tones on it. To
+read the comment, use this command:
+
+```sh
+ffprobe -v error -show_entries format_tags=comment ian_prepped.mov
+```
+
+The comment has the version of podio, and then `3 span(s) bleeped` or
+`not bleeped`.
 
 Import the prepped files into the video editor. Do not change their loudness.
 When the edit is complete, master the export. Refer to section 10.
@@ -97,10 +109,19 @@ If a `NAME.wav` is in the same directory as `NAME.mp4`, podio uses the audio of
 the `.wav` file and the picture of the `.mp4` file. podio does not synchronize
 them. The two files must start at the same time.
 
-podio examines all the files before it starts. If a file is not there, or if
-podio cannot find the rig of a file, podio stops and writes nothing. Then podio
-does the files at the same time. If one file fails, podio completes the other
-files, and then it gives an error message.
+podio examines all the files and all their settings before it starts. podio
+stops and writes nothing in these conditions:
+
+- A file is not there.
+- podio cannot find the rig of a file.
+- A rig, an `audio.toml`, or a word list has a key or a value that is not
+  correct.
+- A stage needs an RNNoise model that is not there.
+
+Then podio does the files at the same time. If one file fails, podio completes
+the other files, and then it gives an error message. podio does not write a
+part of a file. If a prepped file from an earlier operation is there, podio
+does not change it, and it tells you that the file is old.
 
 | Option            | Function                                                   |
 | ----------------- | ---------------------------------------------------------- |
@@ -172,8 +193,9 @@ wordlist = "ian_words.toml"    # for ian.mp4 only
 | `takes.NAME.STAGE`              | the rig              | A change to one stage for one take.      |
 
 `NAME` is the name of the file without the extension. Only the stages in the
-rig are available. podio gives an error message for an unknown stage or an
-unknown key.
+rig are available. podio gives an error message for an unknown stage, for an
+unknown key, and for a value that ffmpeg does not accept. The message gives the
+file, the table, and the key.
 
 ## 5. Make a rig for your voice
 
@@ -205,6 +227,9 @@ earlier. podio gets the frame rate from the video. podio does not move the
 audio of a `.wav` output, because it has no picture. The rigs `josh` and
 `josh_dji` set 4. If you use a different camera for one episode, set
 `[takes.josh] audio_delay_frames = 0` in `audio.toml`.
+
+A rig has only two keys: `audio_delay_frames` and the `[[stage]]` tables. podio
+gives an error message for a different key.
 
 A rig has all the stages, and it sets `enabled = false` for the stages that
 are not usually necessary. Keep this rule: a rig holds what does not change,
@@ -372,6 +397,13 @@ To correct a manifest, do these steps:
    podio debug mux ian.mp4 ian_prepped.wav --out ian_prepped.mov
    ```
 
+   `podio debug mux` does not read the rig. If the rig has an
+   `audio_delay_frames`, give the same value. The rig `josh` sets 4:
+
+   ```sh
+   podio debug mux josh.mp4 josh_prepped.wav --out josh_prepped.mov --audio-delay-frames 4
+   ```
+
 ### The word list
 
 The included word list is `src/podio/data/wordlist.toml`. It has the terms and
@@ -381,14 +413,21 @@ podio finds a full word or a full phrase. It ignores the case and the
 punctuation. It does not find a part of a word, thus the words "class",
 "assassin", and "cockpit" are safe.
 
+Each form of a word is a different term. The term `fuck` does not find
+"fucks", thus the list has the two terms.
+
 To use a different list, give the file in `audio.toml`, or use the `--wordlist`
-option.
+option. A word list has only the keys `terms` and `allowlist`. podio gives an
+error message for a different key, and for a term that has no letters.
 
 ### The tone
 
 The tone is at −19 dBFS RMS. This value is 3 dB less than the delivery
 loudness, thus the peaks of the tone are at −16 dBFS. You cannot change the
 level in the configuration.
+
+At each end of a span, the speech decreases and the tone increases during
+5 ms. Thus the tone does not start or stop with a click.
 
 To change the frequency of the tone, use the `--freq` option of
 `podio debug bleep`. The default is 1000 Hz.
@@ -454,7 +493,8 @@ podio bumper --device "RØDE PodMic USB"
 ```
 
 `podio bumper` is the only command that does not write over its output file. To
-record over a file, use the `--force` option.
+record over a file, use the `--force` option. If ffmpeg stops with an error,
+podio gives an error message and the file is not a complete recording.
 
 ## 10. Master the edit
 
@@ -480,7 +520,8 @@ podio does these steps on the export:
 podio writes `episode_mastered.mp4`. This is the file to publish.
 
 podio copies the picture and does not encode it again. Thus the picture codec
-of the export must be a codec that an `.mp4` file can contain.
+of the export must be a codec that an `.mp4` file can contain. The master has
+all the frames of the export.
 
 An export with AAC audio is also permitted, for example an `.mp4` file. But
 then the audio is encoded two times.
@@ -550,6 +591,7 @@ span. `podio prep` uses the defaults.
 | `debug bleep`     | `--out`     | `censored.wav`        | The output file.                           |
 | `debug bleep`     | `--freq`    | `1000`                | The frequency of the tone in Hz.           |
 | `debug mux`       | `--out`     | `VIDEO_muxed.mov`     | The output file.                           |
+| `debug mux`       | `--audio-delay-frames` | `0`        | Move the audio by this number of frames.   |
 | `debug normalize` | `--out`     | `normalized.wav`      | The output file.                           |
 | `bumper`          | `--device`  | the system microphone | A number or a name.                        |
 | `bumper`          | `--force`   | off                   | Record over the file if it is there.       |
