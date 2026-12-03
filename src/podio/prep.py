@@ -125,7 +125,8 @@ def _audio_delay_s(take: Take, media: Path) -> float:
     except ValueError as error:
         raise ValueError(
             f"{media.name}: audio_delay_frames = {frames} counts frames of a "
-            f"picture, and {error}"
+            f"picture, and {error}; for a file with no picture, set "
+            f"[takes.{take.name}] audio_delay_frames = 0 in audio.toml"
         ) from None
 
 

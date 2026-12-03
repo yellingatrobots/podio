@@ -26,7 +26,9 @@ def _readable_db(value: float | str) -> float | str:
 DbParam = Annotated[float | str, AfterValidator(_readable_db)]
 
 # The limits on the fields below are ffmpeg's own (`ffmpeg -h filter=NAME`).
-# A value ffmpeg would refuse is refused here instead, before any work.
+# A value ffmpeg would refuse is refused here instead, before any work. One
+# limit is tighter than ffmpeg's: it takes a frequency or a width of zero,
+# which no filter here does anything useful with.
 Hertz = Annotated[float, Field(gt=0, le=999_999)]
 Milliseconds = Annotated[float, Field(ge=0.01, le=9000)]
 Fraction = Annotated[float, Field(ge=0, le=1)]
