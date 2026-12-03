@@ -47,6 +47,10 @@ OVERSAMPLED_RATE = 4 * WORKING_RATE
 #: The audio of a mastered video: the one lossy encode an episode gets from
 #: podio. Transparent for speech.
 VIDEO_AUDIO_BITRATE = "192k"
+#: The one audio stream podio reads from a file. Every pass names it, so that
+#: the stream that is measured is the stream that is rendered: left to itself
+#: ffmpeg picks the stream with the most channels, which need not be the first.
+FIRST_AUDIO = ("-map", "0:a:0")
 
 
 def executable() -> str:
@@ -121,6 +125,9 @@ def analyse_command(source: Path) -> list[str]:
     percentile over the windows, and a short window would move the estimate.
     It also measures the audio the chain will actually see, which is what the
     thresholds resolved from this floor are applied to.
+
+    Only the first audio stream is mapped. With no map, ffmpeg hands the null
+    muxer the picture too, and decodes every frame of it to throw away.
     """
     chain = _filters(
         f"aresample={WORKING_RATE}",
@@ -128,7 +135,7 @@ def analyse_command(source: Path) -> list[str]:
         "astats=metadata=1:reset=1",
         "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
     )
-    return _base(source) + ["-af", chain, "-f", "null", "-"]
+    return _base(source) + [*FIRST_AUDIO, "-af", chain, "-f", "null", "-"]
 
 
 def render_command(source: Path, chain: str, destination: Path) -> list[str]:
@@ -139,6 +146,7 @@ def render_command(source: Path, chain: str, destination: Path) -> list[str]:
     an invariant of the pass and not something a chain can opt out of.
     """
     return _base(source) + [
+        *FIRST_AUDIO,
         "-af",
         _filters(f"aresample={WORKING_RATE}", chain, "ebur128=peak=true"),
         "-c:a",
@@ -284,7 +292,7 @@ def mux(source, audio, destination) -> Path:
 def measure_command(source: Path) -> list[str]:
     """Meter a file's loudness and true peak, writing nothing."""
     return _base(source) + [
-        "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-",
+        *FIRST_AUDIO, "-af", "ebur128=peak=true", "-f", "null", "-",
     ]
 
 
@@ -307,7 +315,7 @@ def level_command(source: Path, gain_db: float, destination: Path) -> list[str]:
         "ebur128=peak=true",
     )
     return _base(source) + [
-        "-map", "0:a:0", "-af", chain, "-c:a", "pcm_s24le", str(destination),
+        *FIRST_AUDIO, "-af", chain, "-c:a", "pcm_s24le", str(destination),
     ]
 
 

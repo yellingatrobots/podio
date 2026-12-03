@@ -115,6 +115,24 @@ def test_analyse_command_measures_in_one_second_windows_at_the_working_rate():
     )
 
 
+def test_analysis_decodes_the_first_audio_stream_and_never_the_picture():
+    """With no map, ffmpeg gives the null muxer the video too and decodes all
+    of it; with one, the stream analysed is the stream every later pass reads."""
+    cmd = analyse_command(Path("ian.mp4"))
+    assert cmd[cmd.index("-map") + 1] == "0:a:0"
+    assert cmd.count("-map") == 1
+
+
+def test_the_stream_that_is_rendered_is_the_stream_that_is_measured():
+    for cmd in (
+        render_command(Path("ep.mov"), "highpass=f=80", Path("tmp.wav")),
+        measure_command(Path("ep.mov")),
+        level_command(Path("ep.mov"), 8.0, Path("out.wav")),
+    ):
+        assert cmd[cmd.index("-map") + 1] == "0:a:0"
+        assert cmd.count("-map") == 1
+
+
 def test_render_command_pins_the_working_rate_ahead_of_the_chain():
     cmd = render_command(Path("ian.wav"), "highpass=f=80", Path("tmp.wav"))
     chain = cmd[cmd.index("-af") + 1]
