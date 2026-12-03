@@ -9,10 +9,9 @@ that overlap or touch.
 from __future__ import annotations
 
 import dataclasses
-from typing import List, Sequence
+from collections.abc import Sequence
 
 from .manifest import CensorSpan
-
 
 #: Seconds each edge of a span moves inward, so that the first sound and the
 #: last sound of the word stay audible.
@@ -21,9 +20,9 @@ INSET_SECONDS = 0.03
 
 def adjust_spans(
     spans: Sequence[CensorSpan], inset: float = INSET_SECONDS
-) -> List[CensorSpan]:
+) -> list[CensorSpan]:
     """Inset each span, drop collapsed ones, and merge overlaps."""
-    inset_spans: List[CensorSpan] = []
+    inset_spans: list[CensorSpan] = []
     for s in spans:
         start, end = s.start + inset, s.end - inset
         if end - start <= 0:
@@ -32,13 +31,13 @@ def adjust_spans(
     return _merge_overlaps(inset_spans)
 
 
-def _merge_overlaps(spans: List[CensorSpan]) -> List[CensorSpan]:
+def _merge_overlaps(spans: list[CensorSpan]) -> list[CensorSpan]:
     """Merge spans that overlap or touch.
 
     Two spans that touch are one stretch of tone. Left apart, the tone would
     stop and start again from phase zero where they meet.
     """
-    merged: List[CensorSpan] = []
+    merged: list[CensorSpan] = []
     for s in sorted(spans, key=lambda s: s.start):
         prev = merged[-1] if merged else None
         if prev is not None and s.start <= prev.end:

@@ -12,20 +12,20 @@ from __future__ import annotations
 
 import multiprocessing
 import tempfile
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 from . import __version__, censor, ffmpeg
+from .adjust import INSET_SECONDS
 from .clean import process, report, write_sidecar
 from .config import Take, load_take
 from .deliver import measure
+from .detect import MIN_CONFIDENCE
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
 from .stages import check_chain
-from .adjust import INSET_SECONDS
-from .detect import MIN_CONFIDENCE
 from .transcribe import ASR_DEVICE, LANGUAGE, WhisperXTranscriber
 from .wordlist import WordList
 
@@ -77,8 +77,8 @@ def plan(
     load, a picture with no frame rate to count an audio delay in.
     """
     jobs = []
-    for media in files:
-        media = Path(media)
+    for file in files:
+        media = Path(file)
         if not media.exists():
             raise ValueError(f"no file at {media}")
         take = load_take(media, rigs, rig)

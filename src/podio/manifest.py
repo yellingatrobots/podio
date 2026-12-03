@@ -5,8 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import List
+from datetime import UTC, datetime
 
 SCHEMA_VERSION = 1
 
@@ -42,10 +41,10 @@ class Manifest:
     """
 
     audio_path: str
-    spans: List[CensorSpan] = field(default_factory=list)
+    spans: list[CensorSpan] = field(default_factory=list)
     version: int = SCHEMA_VERSION
     generated_at: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(UTC).isoformat()
     )
 
     def to_dict(self) -> dict:
@@ -68,10 +67,10 @@ class Transcript:
     """
 
     audio_path: str
-    words: List[Word] = field(default_factory=list)
+    words: list[Word] = field(default_factory=list)
     version: int = SCHEMA_VERSION
     generated_at: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(UTC).isoformat()
     )
 
     def to_dict(self) -> dict:

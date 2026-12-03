@@ -100,7 +100,7 @@ def test_each_default_is_the_one_constant_that_prep_uses_too():
 def one_error_line(capsys) -> str:
     err = capsys.readouterr().err
     assert "Traceback" not in err
-    (line,) = [l for l in err.splitlines() if l.startswith("error: ")]
+    (line,) = [line for line in err.splitlines() if line.startswith("error: ")]
     return line
 
 

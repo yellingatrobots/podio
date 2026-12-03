@@ -140,8 +140,9 @@ def bleep_chunks(
                 sample_rate=sample_rate, channels=channels, freq=freq,
                 amplitude=amplitude, fade_frames=fade_frames,
             )
-            chunk = samples.tobytes()
-        yield chunk
+            yield samples.tobytes()
+        else:
+            yield chunk
         first_frame = end_frame
 
 

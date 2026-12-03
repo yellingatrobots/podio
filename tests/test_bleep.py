@@ -1,3 +1,4 @@
+import itertools
 import shutil
 import subprocess
 
@@ -77,7 +78,7 @@ def test_the_take_crosses_over_to_the_tone_at_each_edge_of_a_span():
     # Past the fade nothing of the take is left.
     assert max(abs(s) for s in out[2040:5960]) == 10000
     # No frame steps by more than the fade's slope plus the tone's own.
-    steps = [abs(b - a) for a, b in zip(out[1990:2050], out[1991:2051])]
+    steps = [abs(b - a) for a, b in itertools.pairwise(out[1990:2051])]
     assert max(steps) < level / 40 + 2 * 10000
 
 
@@ -133,7 +134,7 @@ def test_a_take_bleeped_in_chunks_is_the_take_bleeped_whole():
         frame_bytes = 4 * channels
         cuts = sorted(rng.sample(range(1, frames), min(frames - 1, rng.randrange(0, 6))))
         edges = [0, *(c * frame_bytes for c in cuts), len(raw)]
-        chunks = [raw[a:b] for a, b in zip(edges, edges[1:])]
+        chunks = [raw[a:b] for a, b in itertools.pairwise(edges)]
         chunked = b"".join(bleep_chunks(chunks, rate, spans, **options))
 
         assert chunked == whole.tobytes()

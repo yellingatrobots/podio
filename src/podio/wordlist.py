@@ -8,9 +8,9 @@ provides explicit exceptions.
 from __future__ import annotations
 
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
 
 from .manifest import CensorSpan, Word
 from .text import normalize
@@ -21,13 +21,13 @@ class Entry:
     """One wordlist rule."""
 
     term: str                # canonical/display term
-    tokens: Tuple[str, ...]  # normalized token(s); >1 means a phrase
+    tokens: tuple[str, ...]  # normalized token(s); >1 means a phrase
 
 
 WORDLIST_KEYS = {"terms", "allowlist"}
 
 
-def _words(data: dict, key: str) -> List[str]:
+def _words(data: dict, key: str) -> list[str]:
     """The list of strings under `key`, empty when the key is not there."""
     words = data.get(key, [])
     if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
@@ -35,7 +35,7 @@ def _words(data: dict, key: str) -> List[str]:
     return words
 
 
-def _tokens(term: str, key: str) -> Tuple[str, ...]:
+def _tokens(term: str, key: str) -> tuple[str, ...]:
     """A term as its normalized words. An empty token would match every
     stray dash the ASR hears, so a term that yields one is refused."""
     tokens = tuple(normalize(word) for word in term.split())
@@ -47,14 +47,14 @@ def _tokens(term: str, key: str) -> Tuple[str, ...]:
 class WordList:
     """A loaded wordlist: exact terms, multi-word phrases, and an allowlist."""
 
-    def __init__(self, exact: dict, phrases: List[Entry], allowlist: set):
+    def __init__(self, exact: dict, phrases: list[Entry], allowlist: set):
         self._exact = exact                       # normalized token -> Entry
         # Longest phrases first so "son of a bitch" wins over any shorter overlap.
         self._phrases = sorted(phrases, key=lambda e: len(e.tokens), reverse=True)
         self._allowlist = allowlist               # set of normalized tokens
 
     @classmethod
-    def from_dict(cls, data: dict) -> "WordList":
+    def from_dict(cls, data: dict) -> WordList:
         """A wordlist from its parsed TOML. Raises ValueError for anything
         that would leave it censoring something other than what was written:
         a misspelled key, a string where a list goes, a term with no letters.
@@ -73,7 +73,7 @@ class WordList:
             for token in _tokens(word, "allowlist")
         }
         exact: dict = {}
-        phrases: List[Entry] = []
+        phrases: list[Entry] = []
         for term in _words(data, "terms"):
             entry = Entry(term=term, tokens=_tokens(term, "terms"))
             if len(entry.tokens) > 1:
@@ -83,7 +83,7 @@ class WordList:
         return cls(exact, phrases, allowlist)
 
     @classmethod
-    def from_file(cls, path) -> "WordList":
+    def from_file(cls, path) -> WordList:
         """The wordlist in the TOML file at `path`. Raises ValueError, naming
         the file, when it cannot be read as one."""
         try:
@@ -94,7 +94,7 @@ class WordList:
         except ValueError as error:  # a TOML error is one too
             raise ValueError(f"{path}: {error}") from None
 
-    def match_at(self, norms: Sequence[str], i: int) -> Tuple[Optional[Entry], int]:
+    def match_at(self, norms: Sequence[str], i: int) -> tuple[Entry | None, int]:
         """Return (entry, length) for the longest match starting at index i.
 
         length is how many words the match consumes; (None, 0) means no match.
@@ -116,10 +116,10 @@ class WordList:
         return None, 0
 
 
-def find_spans(words: Sequence[Word], wordlist: WordList) -> List[CensorSpan]:
+def find_spans(words: Sequence[Word], wordlist: WordList) -> list[CensorSpan]:
     """Scan transcribed words and return the spans that should be bleeped."""
     norms = [normalize(w.text) for w in words]
-    spans: List[CensorSpan] = []
+    spans: list[CensorSpan] = []
     i = 0
     n = len(words)
     while i < n:

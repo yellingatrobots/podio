@@ -4,7 +4,7 @@ delivery loudness (-16 LUFS, under -1 dBTP). Censoring is a separate stage.
 
 import sys
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from . import ffmpeg
@@ -54,7 +54,7 @@ def process(take: Take, rnnoise_models: Path, workdir: Path, output: Path) -> Re
 
 def write_sidecar(path: Path, results: list[Result]):
     lines = [
-        f"# written by podio at {datetime.now(timezone.utc).isoformat()}",
+        f"# written by podio at {datetime.now(UTC).isoformat()}",
         "# a record of one run; never read back as input",
         f"target_lufs = {TARGET_LUFS}",
         f"true_peak_limit_db = {TRUE_PEAK_LIMIT_DB}",

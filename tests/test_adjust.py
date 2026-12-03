@@ -1,5 +1,5 @@
-from podio.manifest import CensorSpan
 from podio.adjust import adjust_spans
+from podio.manifest import CensorSpan
 
 
 def span(start, end, term="fuck"):
@@ -48,6 +48,7 @@ def test_spans_that_touch_merge_so_the_tone_does_not_restart_between_them():
 def test_adjusted_spans_are_in_order_and_never_overlap_or_touch():
     """Property, over seeded random spans: whatever comes in, what goes out is
     sorted, disjoint, and covers exactly the frames the inset spans covered."""
+    import itertools
     import random
 
     rng = random.Random(1234)
@@ -61,7 +62,7 @@ def test_adjusted_spans_are_in_order_and_never_overlap_or_touch():
         out = adjust_spans(spans, inset=inset)
 
         assert all(s.start < s.end for s in out)
-        assert all(a.end < b.start for a, b in zip(out, out[1:]))
+        assert all(a.end < b.start for a, b in itertools.pairwise(out))
         ticks = [t / 20 for t in range(0, 1000)]
         kept = [(s.start + inset, s.end - inset) for s in spans
                 if s.end - inset > s.start + inset]

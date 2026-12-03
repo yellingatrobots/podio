@@ -53,9 +53,11 @@ same packages. Nix supplies only the interpreter, ffmpeg, and the tools.
 Refer to [ADR 0004](docs/adr/0004-uv-lock-is-the-dependency-source.md).
 
 ```sh
-nix develop            # ffmpeg, just, uv, python and the dependencies
+nix develop            # ffmpeg, just, uv, ruff, python and the dependencies
 just                   # shows the tasks
 just test              # does the tests
+just lint              # examines the source with ruff
+nix flake check        # the tests, ruff, and the installed program
 ```
 
 In the shell, `podio` is an editable installation of `src/`, thus `podio`
@@ -70,7 +72,7 @@ To add a dependency, do `uv add NAME` in the shell. uv changes `pyproject.toml`
 and `uv.lock`, and direnv builds the shell again. If a Linux build then stops
 because a `.so` library is not there, add the library to `fixups` in `flake.nix`.
 
-The justfile has only the tasks of the repository (`test`, `install`,
+The justfile has only the tasks of the repository (`test`, `lint`, `install`,
 `censor`). Its recipes operate in the repository. For an episode, use `podio`.
 
 `nix run` needs no clone, and the directory of the episode is independent of

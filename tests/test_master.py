@@ -29,8 +29,8 @@ def make_export(path: Path, seconds: int = 12):
             "-f", "lavfi", "-i", f"sine=f=440:d={seconds}:sample_rate=48000",
             "-f", "lavfi", "-i", f"anoisesrc=d={seconds}:c=pink:a=0.01:r=48000",
             "-filter_complex",
-            f"[1:a]volume='if(lt(t,{half}),0.0158,0.126)':eval=frame[tone];"
-            "[tone][2:a]amix=inputs=2:normalize=0,pan=stereo|c0=c0|c1=c0[out]",
+            (f"[1:a]volume='if(lt(t,{half}),0.0158,0.126)':eval=frame[tone];"
+             "[tone][2:a]amix=inputs=2:normalize=0,pan=stereo|c0=c0|c1=c0[out]"),
             "-map", "0:v", "-map", "[out]",
             "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-c:a", "pcm_s24le", str(path),
         ],

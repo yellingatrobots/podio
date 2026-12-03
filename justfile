@@ -1,4 +1,4 @@
-# Repo tasks: install, test, and a one-shot censor demo. Recipes run in this
+# Repo tasks: install, test, lint, and a one-shot censor demo. Recipes run in this
 # directory, so episodes are worked on with `podio` itself, not through here.
 #
 # Recipes go through `uv run`, which works the same with or without nix: in
@@ -24,6 +24,12 @@ install:
 # Run the tests
 test:
     uv run pytest -q
+
+# Ruff, with the rules in pyproject.toml. Ruff is in the nix dev shell.
+#
+# Lint the source and the tests
+lint:
+    ruff check src tests
 
 # e.g. `just censor test_audio/profanity.m4a`. Fast model by default.
 #

@@ -8,14 +8,14 @@ ML stack is only touched when actually transcribing.
 from __future__ import annotations
 
 import sys
-import warnings
 import threading
 import time
+import warnings
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Iterator, List, Protocol
+from typing import Protocol
 
 from .manifest import Word
-
 
 #: What detection runs with unless told otherwise. `base.en` is the fast
 #: model; `large-v3` hears more and takes longer.
@@ -77,7 +77,7 @@ class Transcriber(Protocol):
     over the take, not a copy converted on the model's behalf.
     """
 
-    def transcribe(self, audio_path: str) -> List[Word]:
+    def transcribe(self, audio_path: str) -> list[Word]:
         ...
 
 
@@ -103,7 +103,7 @@ class WhisperXTranscriber:
         self.language = language
         self.threads = threads
 
-    def transcribe(self, audio_path: str) -> List[Word]:
+    def transcribe(self, audio_path: str) -> list[Word]:
         with _without_torchcodec_warning():
             import whisperx  # lazy: keeps torch out of the pure path
 
@@ -130,7 +130,7 @@ class WhisperXTranscriber:
                     result["segments"], align_model, meta, audio, self.device
                 )
 
-        words: List[Word] = []
+        words: list[Word] = []
         for segment in aligned["segments"]:
             for w in segment.get("words", []):
                 # Alignment can drop timestamps for non-speech tokens; skip them.

@@ -6,16 +6,16 @@ from podio.ffmpeg import (
     FFMPEG_VARIABLE,
     analyse_command,
     encode_video_command,
+    executable,
     level_command,
     measure_command,
-    executable,
     parse_frame_rate,
     parse_has_picture,
-    tag_command,
-    whole,
     parse_loudness,
     parse_noise_floor,
     render_command,
+    tag_command,
+    whole,
 )
 
 
@@ -201,14 +201,18 @@ def test_the_frame_rate_is_read_from_the_video_stream():
 
 
 def test_a_file_with_no_video_stream_has_no_frame_rate():
-    audio_only = "\n".join(l for l in STREAMS.splitlines() if "Video" not in l)
+    audio_only = "\n".join(
+        line for line in STREAMS.splitlines() if "Video" not in line
+    )
     with pytest.raises(ValueError, match="frame rate"):
         parse_frame_rate(audio_only)
 
 
 def test_a_video_stream_is_a_picture_and_cover_art_is_not():
     cover = STREAMS.replace("30k tbn (default)", "90k tbn (attached pic)")
-    audio_only = "\n".join(l for l in STREAMS.splitlines() if "Video" not in l)
+    audio_only = "\n".join(
+        line for line in STREAMS.splitlines() if "Video" not in line
+    )
 
     assert parse_has_picture(STREAMS)
     assert not parse_has_picture(cover)

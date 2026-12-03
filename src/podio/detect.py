@@ -7,13 +7,10 @@ here that knows what its model wants.
 
 from __future__ import annotations
 
-from typing import Tuple
-
-from .manifest import Manifest, Transcript
 from .adjust import INSET_SECONDS, adjust_spans
+from .manifest import Manifest, Transcript
 from .transcribe import Transcriber
 from .wordlist import WordList, find_spans
-
 
 #: The ASR confidence below which a detected word is dropped. Zero keeps
 #: every word: nothing reviews what is dropped, so dropping is not the default.
@@ -26,7 +23,7 @@ def transcribe_and_detect(
     wordlist: WordList,
     inset: float = INSET_SECONDS,
     min_confidence: float = MIN_CONFIDENCE,
-) -> Tuple[Transcript, Manifest]:
+) -> tuple[Transcript, Manifest]:
     """Transcribe `audio_path`, then detect and post-process spans.
 
     Returns both artifacts: the full transcript (auditable record) and the

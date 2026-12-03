@@ -122,6 +122,22 @@
           installPhase = "touch $out";
         };
 
+        # Ruff's rules are named in pyproject.toml; its version follows
+        # flake.lock.
+        lint = pkgs.runCommand "podio-lint" { nativeBuildInputs = [ pkgs.ruff ]; } ''
+          cd ${./.}
+          ruff check --no-cache src tests
+          touch $out
+        '';
+
+        # The pytest check runs the source tree. This runs what is installed:
+        # the entry point, and the wrapper that tells it which ffmpeg to use.
+        installed = pkgs.runCommand "podio-installed" { } ''
+          ${podio}/bin/podio --version | grep -F "podio ${version}"
+          grep -F "${ffmpeg}/bin/ffmpeg" ${podio}/bin/podio
+          touch $out
+        '';
+
         # podio is installed editable from $REPO_ROOT/src, so `podio` runs the
         # working tree. uv is here to edit uv.lock, never to make a .venv.
         devVenv = (pythonSet.overrideScope (lib.composeManyExtensions [
@@ -135,10 +151,13 @@
         ])).mkVirtualEnv "podio-dev-env" workspace.deps.all;
       in {
         packages.default = podio;
-        checks.default = pytest;
+        checks = {
+          default = pytest;
+          inherit lint installed;
+        };
 
         devShells.default = pkgs.mkShell {
-          packages = [ devVenv pkgs.uv ffmpeg pkgs.just ];
+          packages = [ devVenv pkgs.uv ffmpeg pkgs.just pkgs.ruff ];
           env = {
             UV_NO_SYNC = "1";
             UV_PYTHON = "${devVenv}/bin/python";
