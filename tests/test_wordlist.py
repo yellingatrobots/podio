@@ -68,6 +68,16 @@ def test_the_shipped_wordlist_loads_and_respects_its_allowlist():
     assert find_spans(words("the", "class", "cockpit"), wordlist) == []
 
 
+@pytest.mark.parametrize("form", [
+    "fucks", "fuckers", "motherfuckers", "motherfucking", "assholes", "shitty",
+    "bullshit",
+])
+def test_the_shipped_wordlist_has_the_other_forms_of_its_words(form):
+    """Whole-word matching finds only the forms that are listed."""
+    wordlist = WordList.from_file(cli.WORDLIST)
+    assert [s.term for s in find_spans(words("oh", form.capitalize() + ","), wordlist)] == [form]
+
+
 # A wordlist that loads but censors something other than what was written is
 # worse than one that does not load: prep reports "0 spans" and looks done.
 
