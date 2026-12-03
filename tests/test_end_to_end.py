@@ -114,8 +114,70 @@ def test_mux_puts_the_censored_audio_over_the_source_video(tmp_path):
     out = tmp_path / "episode_censored.mov"
     assert main(["debug", "mux", str(tmp_path / "episode.mp4"),
                  str(tmp_path / "alex_censored.wav"), "--out", str(out)]) == 0
-    # The picture is copied through and the wav lands intact, not re-encoded.
-    assert streams_of(out) == ["mpeg4,video", "pcm_s16le,audio"]
+    # The picture is copied through, and the audio is what prep writes: PCM,
+    # at 24 bits whatever the wav came as, since a delay or a pad has to run
+    # as a filter and a filtered stream cannot be copied.
+    assert streams_of(out) == ["mpeg4,video", "pcm_s24le,audio"]
+
+
+def frames_of(path: Path) -> int:
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+         "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    return int(probe.stdout.strip())
+
+
+def max_volume_of_head(path: Path, seconds: float) -> float:
+    output = ffmpeg.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-t", str(seconds), "-i", str(path),
+         "-af", "volumedetect", "-f", "null", "-"]
+    )
+    return float(output.split("max_volume:")[1].split("dB")[0])
+
+
+def test_mux_keeps_every_frame_of_a_picture_that_outlasts_the_audio(tmp_path):
+    make_video(tmp_path / "episode.mp4")  # 2 s at 15 fps
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=300:d=1",
+         str(tmp_path / "short.wav")],
+        check=True,
+    )
+    out = tmp_path / "episode_muxed.mov"
+
+    assert main(["debug", "mux", str(tmp_path / "episode.mp4"),
+                 str(tmp_path / "short.wav")]) == 0
+
+    assert frames_of(tmp_path / "episode.mp4") == 30
+    assert frames_of(out) == 30
+
+
+def test_mux_delays_the_audio_by_the_frames_it_is_given(tmp_path):
+    """Prep moves the audio by the rig's audio_delay_frames. Without the same
+    here, a manifest corrected by hand gave a file out of step with prep's."""
+    make_video(tmp_path / "episode.mp4")  # 15 fps: 3 frames are 0.2 s
+    make_take(tmp_path / "alex_censored.wav")
+    out = tmp_path / "delayed.mov"
+
+    assert main(["debug", "mux", str(tmp_path / "episode.mp4"),
+                 str(tmp_path / "alex_censored.wav"), "--out", str(out),
+                 "--audio-delay-frames", "3"]) == 0
+
+    assert max_volume_of_head(out, 0.15) < -60
+    assert max_volume_of_head(tmp_path / "alex_censored.wav", 0.15) > -40
+    assert frames_of(out) == 30
+
+
+def test_mux_that_fails_leaves_no_file(tmp_path):
+    make_take(tmp_path / "alex_censored.wav")
+    (tmp_path / "episode.mp4").write_bytes(b"not a video")
+
+    assert main(["debug", "mux", str(tmp_path / "episode.mp4"),
+                 str(tmp_path / "alex_censored.wav")]) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "alex_censored.wav", "episode.mp4",
+    ]
 
 
 def test_mux_names_its_output_after_the_source_when_not_told(tmp_path):

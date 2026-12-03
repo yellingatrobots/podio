@@ -307,3 +307,73 @@ def test_an_audio_delay_on_a_file_with_no_picture_stops_everything_before_any_wo
     err = capsys.readouterr().err
     assert "josh.mka: audio_delay_frames = 3" in err and "frame rate" in err
     assert "floor" not in err
+
+
+def frames_of(path: Path) -> int:
+    return int(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+         "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip())
+
+
+def comment_of(path: Path) -> str:
+    return subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format_tags=comment",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def test_a_wav_shorter_than_its_video_costs_the_picture_no_frames(episode):
+    """-shortest used to end the file with the audio, and the tail of the
+    picture went with it."""
+    make_video(episode / "ian.mp4")            # 4 s at 15 fps
+    make_take(episode / "ian.wav", seconds=2)  # the take's audio, and shorter
+
+    assert prep(episode, "--no-bleep", str(episode / "ian.mp4")) == 0
+
+    assert frames_of(episode / "ian.mp4") == 60
+    assert frames_of(episode / "ian_prepped.mov") == 60
+
+
+def test_an_audio_delay_that_brings_the_audio_forward_costs_the_picture_no_frames(
+    episode,
+):
+    (episode.parent / "rigs" / "josh.toml").write_text("audio_delay_frames = -3\n" + RIG)
+    make_video(episode / "josh.mp4")
+
+    assert prep(episode, "--no-bleep", str(episode / "josh.mp4")) == 0
+
+    assert frames_of(episode / "josh_prepped.mov") == 60
+
+
+def test_the_prepped_file_says_whether_it_was_bleeped(episode, capsys):
+    """A take prepped with --no-bleep has the name and the loudness of a
+    censored one; the comment is what tells them apart."""
+    make_take(episode / "ian.wav")
+    make_video(episode / "josh.mp4")
+
+    assert prep(episode, "-j", "1", str(episode / "ian.wav"), str(episode / "josh.mp4")) == 0
+    assert comment_of(episode / "ian_prepped.wav").endswith(": 0 span(s) bleeped")
+    assert comment_of(episode / "josh_prepped.mov").endswith(": 0 span(s) bleeped")
+    assert "(0 span(s) bleeped)" in capsys.readouterr().err
+
+    assert prep(episode, "--no-bleep", "-j", "1",
+                str(episode / "ian.wav"), str(episode / "josh.mp4")) == 0
+    assert comment_of(episode / "ian_prepped.wav").endswith(": not bleeped")
+    assert comment_of(episode / "josh_prepped.mov").endswith(": not bleeped")
+    assert comment_of(episode / "ian_prepped.wav").startswith("podio ")
+
+
+def test_a_file_that_fails_leaves_the_earlier_output_and_says_it_is_earlier(
+    episode, capsys
+):
+    (episode / "josh.wav").write_bytes(b"not audio")
+    (episode / "josh_prepped.wav").write_bytes(b"from an earlier run")
+
+    assert prep(episode, "--no-bleep", str(episode / "josh.wav")) == 1
+
+    assert (episode / "josh_prepped.wav").read_bytes() == b"from an earlier run"
+    assert sorted(p.name for p in episode.iterdir()) == ["josh.wav", "josh_prepped.wav"]
+    assert "josh_prepped.wav is left from an earlier run" in capsys.readouterr().err

@@ -226,15 +226,21 @@ def _cmd_bleep(args) -> int:
 
 
 def _cmd_mux(args) -> int:
-    """Put a finished audio track over a source video, keeping the video as-is.
+    """Put a finished audio track over a source video: the last step of prep.
 
     The default is a QuickTime file whatever the source was, because that is
-    the container the WAV survives in — see ffmpeg.PCM_CONTAINERS.
+    the container the audio stays PCM in — see ffmpeg.PCM_CONTAINERS.
     """
-    out = args.out or Path(args.video).with_name(f"{Path(args.video).stem}_muxed.mov")
+    video = Path(args.video)
+    out = Path(args.out) if args.out else video.with_name(f"{video.stem}_muxed.mov")
+    frames = args.audio_delay_frames
     try:
-        ffmpeg.mux(args.video, args.audio, out)
-    except RuntimeError as error:
+        delay = frames / ffmpeg.frame_rate(video) if frames else 0.0
+        if frames:
+            report(f"audio delayed {frames} frame(s), {delay * 1000:+.1f} ms")
+        with ffmpeg.whole(out) as written:
+            ffmpeg.encode_video(video, args.audio, written, audio_delay_s=delay)
+    except (ValueError, RuntimeError) as error:
         report(f"error: {error}")
         return 1
     print(f"wrote {out}")
@@ -562,21 +568,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_mux = command(
         "mux",
         """
-        debug: put a finished track over a video.
+        debug: put a finished track over a video, as prep's last step does.
 
           VIDEO + AUDIO ──▶ picture copied, audio replaced ──▶ OUT
 
-        OUT defaults to VIDEO_muxed.mov. .mov and .mkv copy the wav in as
-        it is; anything else re-encodes it to AAC. Nothing is synced or
-        mixed.
+        OUT defaults to VIDEO_muxed.mov. .mov and .mkv hold the audio as
+        24-bit PCM; anything else encodes it to AAC. OUT is as long as
+        the picture: audio that ends first is followed by silence.
+
+        Prep moves the audio by the take's audio_delay_frames, and this
+        moves it only by --audio-delay-frames: give the rig's value to
+        get the file prep writes. Nothing is mixed.
         """,
     )
     p_mux.add_argument("video", help="the source video (its picture is copied through)")
     p_mux.add_argument("audio", help="the audio to put over it, e.g. a censored take")
     p_mux.add_argument(
         "--out", default=None,
-        help="output file (default: VIDEO_muxed.mov; .mov/.mkv keep the wav "
-             "as it is, anything else re-encodes it to AAC)",
+        help="output file (default: VIDEO_muxed.mov; .mov/.mkv hold 24-bit "
+             "PCM, anything else encodes AAC)",
+    )
+    p_mux.add_argument(
+        "--audio-delay-frames", type=int, default=0, metavar="N",
+        help="hold the audio back N frames of the picture; negative brings "
+             "it forward (default 0; prep uses the rig's audio_delay_frames)",
     )
     p_mux.set_defaults(func=_cmd_mux)
 

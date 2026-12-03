@@ -11,7 +11,6 @@ run in parallel processes, and one failing never stops the rest.
 from __future__ import annotations
 
 import multiprocessing
-import shutil
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
@@ -19,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from . import censor, ffmpeg
+from . import __version__, censor, ffmpeg
 from .clean import process, report, write_sidecar
 from .config import Take, load_take
 from .deliver import measure
@@ -146,6 +145,10 @@ def prep_one(job: Job) -> Path:
             job.take, job.rnnoise_models, work, work / f"{name}_cleaned.wav"
         )
         audio = result.output
+        # Carried in the file: a take prepped with --no-bleep has the name
+        # and the loudness of a censored one, and nothing else to tell them
+        # apart.
+        censored = "not bleeped"
         if job.wordlist:
             transcriber = WhisperXTranscriber(model_size=job.model, device="cpu", language="en")
             manifest, spans = censor.detect_into(
@@ -154,6 +157,8 @@ def prep_one(job: Job) -> Path:
             )
             report(f"{name:6} detected {spans} span(s)")
             audio = censor.splice(audio, manifest, work, name)
+            censored = f"{spans} span(s) bleeped"
+        comment = f"podio {__version__}: {censored}"
         write_sidecar(work / "audio_analysis.toml", [result])
 
         frames = job.take.audio_delay_frames
@@ -163,16 +168,19 @@ def prep_one(job: Job) -> Path:
                     f"{name:6} audio_delay_frames = {frames} not applied: "
                     f"{job.media.name} has no picture to sync to"
                 )
-            shutil.copyfile(audio, job.output)
+            with ffmpeg.whole(job.output) as written:
+                ffmpeg.run(ffmpeg.tag_command(audio, written, comment))
         else:
             if frames:
                 report(
                     f"{name:6} audio delayed {frames} frame(s), "
                     f"{job.audio_delay_s * 1000:+.1f} ms"
                 )
-            ffmpeg.run(ffmpeg.encode_video_command(
-                job.media, audio, job.output, audio_delay_s=job.audio_delay_s
-            ))
+            with ffmpeg.whole(job.output) as written:
+                ffmpeg.encode_video(
+                    job.media, audio, written,
+                    audio_delay_s=job.audio_delay_s, comment=comment,
+                )
     # Metered as written: this is the file the NLE gets.
     delivered = measure(job.output)
     if not meets_delivery(delivered.integrated_lufs, delivered.true_peak_db):
@@ -181,7 +189,7 @@ def prep_one(job: Job) -> Path:
             f"LUFS  TP {delivered.true_peak_db:.1f} dB, outside "
             f"{TARGET_LUFS:g} LUFS / {TRUE_PEAK_LIMIT_DB:g} dBTP"
         )
-    report(f"{name:6} wrote {job.output}")
+    report(f"{name:6} wrote {job.output} ({censored})")
     return job.output
 
 
@@ -214,5 +222,10 @@ def _report_failure(job: Job, outcome) -> int:
         outcome()
     except Exception as error:  # every failure of one file, reported, not hidden
         report(f"{job.take.name:6} FAILED {job.media}: {error}")
+        if job.output.exists():
+            report(
+                f"{job.take.name:6} NOTE   {job.output.name} is left from an "
+                f"earlier run"
+            )
         return 1
     return 0

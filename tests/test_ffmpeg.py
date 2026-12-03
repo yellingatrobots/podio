@@ -10,6 +10,9 @@ from podio.ffmpeg import (
     measure_command,
     executable,
     parse_frame_rate,
+    parse_has_picture,
+    tag_command,
+    whole,
     parse_loudness,
     parse_noise_floor,
     render_command,
@@ -201,6 +204,77 @@ def test_a_file_with_no_video_stream_has_no_frame_rate():
     audio_only = "\n".join(l for l in STREAMS.splitlines() if "Video" not in l)
     with pytest.raises(ValueError, match="frame rate"):
         parse_frame_rate(audio_only)
+
+
+def test_a_video_stream_is_a_picture_and_cover_art_is_not():
+    cover = STREAMS.replace("30k tbn (default)", "90k tbn (attached pic)")
+    audio_only = "\n".join(l for l in STREAMS.splitlines() if "Video" not in l)
+
+    assert parse_has_picture(STREAMS)
+    assert not parse_has_picture(cover)
+    assert not parse_has_picture(audio_only)
+
+
+def test_audio_over_a_picture_is_padded_so_the_picture_is_the_shortest_stream():
+    """-shortest ends the file with its shortest stream: unpadded, audio that
+    ends first takes the tail of the picture with it."""
+    cmd = encode_video_command(Path("ep.mp4"), Path("a.wav"), Path("out.mov"), pad=True)
+    assert _audio_filter(cmd) == "apad"
+    assert "-shortest" in cmd
+
+
+def test_the_pad_comes_after_the_delay_so_the_delay_is_not_padded_away():
+    held = encode_video_command(
+        Path("ep.mp4"), Path("a.wav"), Path("out.mov"), 0.1, pad=True
+    )
+    cut = encode_video_command(
+        Path("ep.mp4"), Path("a.wav"), Path("out.mov"), -0.1, pad=True
+    )
+    assert _audio_filter(held) == "adelay=delays=100:all=1,apad"
+    assert _audio_filter(cut) == "atrim=start=0.1,asetpts=PTS-STARTPTS,apad"
+
+
+def test_a_comment_is_written_over_the_source_s_metadata():
+    cmd = encode_video_command(
+        Path("ep.mp4"), Path("a.wav"), Path("out.mov"), comment="podio 1: not bleeped"
+    )
+    assert cmd[cmd.index("-metadata") + 1] == "comment=podio 1: not bleeped"
+    assert cmd.index("-metadata") > cmd.index("-map_metadata")
+    plain = encode_video_command(Path("ep.mp4"), Path("a.wav"), Path("out.mov"))
+    assert "-metadata" not in plain
+
+
+def test_tagging_copies_the_audio_and_never_encodes_it():
+    cmd = tag_command(Path("a.wav"), Path("out.wav"), "podio 1: not bleeped")
+    assert cmd[cmd.index("-c:a") + 1] == "copy"
+    assert cmd[cmd.index("-metadata") + 1] == "comment=podio 1: not bleeped"
+    assert cmd[-1] == "out.wav"
+
+
+# A file under its final name is a result. One that failed part-way is not.
+
+
+def test_a_file_is_under_its_name_only_once_it_is_whole(tmp_path):
+    destination = tmp_path / "ian_prepped.mov"
+    with whole(destination) as written:
+        assert written.parent == destination.parent
+        assert written.suffix == ".mov"  # the suffix picks ffmpeg's container
+        assert written.name.startswith(".")
+        written.write_text("new")
+        assert not destination.exists()
+    assert destination.read_text() == "new"
+    assert [p.name for p in tmp_path.iterdir()] == ["ian_prepped.mov"]
+
+
+def test_a_write_that_fails_leaves_the_earlier_file_and_no_part_of_a_new_one(tmp_path):
+    destination = tmp_path / "ian_prepped.mov"
+    destination.write_text("earlier")
+    with pytest.raises(RuntimeError, match="ffmpeg failed"):
+        with whole(destination) as written:
+            written.write_text("half")
+            raise RuntimeError("ffmpeg failed")
+    assert destination.read_text() == "earlier"
+    assert [p.name for p in tmp_path.iterdir()] == ["ian_prepped.mov"]
 
 
 def _audio_filter(cmd):

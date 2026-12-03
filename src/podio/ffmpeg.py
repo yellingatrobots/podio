@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import wave
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from .levels import LIMITER_CEILING_DB, db_to_linear
@@ -39,6 +40,8 @@ INTEGRATED = re.compile(r"^\s+I:\s*(-?[\d.]+) LUFS", re.MULTILINE)
 TRUE_PEAK = re.compile(r"^\s+Peak:\s*(-?[\d.]+) dBFS", re.MULTILINE)
 #: "Stream #0:0...: Video: h264 ..., 29.97 fps, 29.97 tbr, ..."
 FRAME_RATE = re.compile(r"Stream #.*: Video: .*?, ([\d.]+) fps")
+#: A video stream that is not cover art, which ffmpeg marks "(attached pic)".
+PICTURE = re.compile(r"Stream #.*: Video: (?!.*\(attached pic\))")
 #: Containers that hold PCM, so a finished WAV can be muxed in untouched. MP4
 #: is not one of them in any player worth relying on.
 PCM_CONTAINERS = {".mov", ".mkv"}
@@ -116,8 +119,7 @@ def parse_frame_rate(output: str) -> float:
 
 
 def frame_rate(video: Path) -> float:
-    # With no output named, ffmpeg describes its input and then fails.
-    return parse_frame_rate(probe([executable(), "-hide_banner", "-i", str(video)]))
+    return parse_frame_rate(describe(video))
 
 
 def _base(source: Path) -> list[str]:
@@ -313,36 +315,12 @@ def _failure(command: list[str], errors) -> str:
 
 
 def _audio_codec(destination: Path) -> str:
-    """What the mux can write: PCM where the container carries it, else AAC.
+    """What a video can carry: PCM where the container holds it, else AAC.
 
     A container that carries PCM keeps the audio bit-for-bit; anywhere else it
     has to be encoded, and the censored track loses a generation.
     """
     return "pcm_s24le" if Path(destination).suffix.lower() in PCM_CONTAINERS else "aac"
-
-
-def mux_command(source: Path, audio: Path, destination: Path) -> list[str]:
-    """ffmpeg args to put `audio` over `source`'s video into `destination`.
-
-    `audio` is a finished file, so a PCM container copies it rather than
-    re-encoding: it is already at the depth it should be.
-    """
-    codec = "copy" if Path(destination).suffix.lower() in PCM_CONTAINERS else "aac"
-    return [
-        executable(), "-y",
-        "-i", str(source),
-        "-i", str(audio),
-        "-map", "0:v?", "-map", "1:a",
-        "-c:v", "copy", "-c:a", codec,
-        "-shortest",
-        str(destination),
-    ]
-
-
-def mux(source, audio, destination) -> Path:
-    """Replace `source`'s audio track with `audio`, copying any video through."""
-    _execute(mux_command(Path(source), Path(audio), Path(destination)))
-    return Path(destination)
 
 
 def measure_command(source: Path) -> list[str]:
@@ -376,33 +354,108 @@ def level_command(source: Path, gain_db: float, destination: Path) -> list[str]:
 
 
 def encode_video_command(
-    video: Path, audio: Path, destination: Path, audio_delay_s: float = 0.0
+    video: Path,
+    audio: Path,
+    destination: Path,
+    audio_delay_s: float = 0.0,
+    *,
+    pad: bool = False,
+    comment: str | None = None,
 ) -> list[str]:
     """Put finished audio over `video`'s picture, the picture untouched.
 
     The audio stays 24-bit PCM where `destination` carries it (.mov, .mkv) and
     is encoded to AAC anywhere else. A positive `audio_delay_s` holds the audio
-    back behind silence; a negative one cuts its head. -shortest keeps the
-    result as long as the picture.
+    back behind silence; a negative one cuts its head.
+
+    -shortest ends the file with its shortest stream. With `pad`, the audio
+    runs on in silence for as long as it is asked, so the shortest stream is
+    the picture and no frame of it is lost to audio that ends first. Pad only
+    over a picture: with nothing else to end it, padded audio never ends.
     """
-    shift = []
+    filters = []
     if audio_delay_s > 0:
-        shift = ["-af", f"adelay=delays={audio_delay_s * 1000:g}:all=1"]
+        filters = [f"adelay=delays={audio_delay_s * 1000:g}:all=1"]
     elif audio_delay_s < 0:
-        shift = ["-af", f"atrim=start={-audio_delay_s:g},asetpts=PTS-STARTPTS"]
+        filters = [f"atrim=start={-audio_delay_s:g}", "asetpts=PTS-STARTPTS"]
+    if pad:
+        filters.append("apad")
     codec = _audio_codec(destination)
-    bitrate = ["-b:a", VIDEO_AUDIO_BITRATE] if codec == "aac" else []
     return [
         executable(), "-hide_banner", "-y",
         "-i", str(video),
         "-i", str(audio),
         "-map", "0:v?", "-map", "1:a", "-map_metadata", "0",
-        *shift,
-        "-c:v", "copy", "-c:a", codec, *bitrate,
+        *(["-metadata", f"comment={comment}"] if comment else []),
+        *(["-af", ",".join(filters)] if filters else []),
+        "-c:v", "copy", "-c:a", codec,
+        *(["-b:a", VIDEO_AUDIO_BITRATE] if codec == "aac" else []),
         "-movflags", "+faststart",
         "-shortest",
         str(destination),
     ]
+
+
+def parse_has_picture(output: str) -> bool:
+    """Whether ffmpeg describes a video stream that is a picture in time.
+
+    Cover art is a video stream of one frame. It is not a picture to keep
+    audio in step with, and it would end a padded file after that one frame.
+    """
+    return bool(PICTURE.search(output))
+
+
+def has_picture(source: Path) -> bool:
+    return parse_has_picture(describe(source))
+
+
+def describe(source: Path) -> str:
+    # With no output named, ffmpeg describes its input and then fails.
+    return probe([executable(), "-hide_banner", "-i", str(source)])
+
+
+def encode_video(
+    video,
+    audio,
+    destination,
+    *,
+    audio_delay_s: float = 0.0,
+    comment: str | None = None,
+) -> Path:
+    """Write `audio` over `video`'s picture, as long as the picture is."""
+    run(encode_video_command(
+        Path(video), Path(audio), Path(destination), audio_delay_s,
+        pad=has_picture(Path(video)), comment=comment,
+    ))
+    return Path(destination)
+
+
+def tag_command(audio: Path, destination: Path, comment: str) -> list[str]:
+    """Copy `audio` to `destination` sample for sample, with a comment on it."""
+    return [
+        executable(), "-hide_banner", "-y",
+        "-i", str(audio),
+        "-c:a", "copy", "-metadata", f"comment={comment}",
+        str(destination),
+    ]
+
+
+@contextmanager
+def whole(destination: Path) -> Iterator[Path]:
+    """A path to write `destination` at; it becomes `destination` only if the
+    block ends without an error.
+
+    ffmpeg writes its output as it goes, so a run that fails or is killed
+    leaves part of a file. Under the final name that part looks like a result.
+    The name written to keeps the suffix, because the suffix is how ffmpeg
+    picks the container, and is hidden, so nothing takes it for a take.
+    """
+    partial = destination.with_name(f".{destination.name}")
+    try:
+        yield partial
+        os.replace(partial, destination)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def _execute(
