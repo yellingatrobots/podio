@@ -57,9 +57,9 @@ def _without_torchcodec_warning() -> Iterator[None]:
     path to open — the warning fires from an import, not from a failure.
 
     It is also not fixable where podio runs: torchcodec wants FFmpeg 4-7
-    (libavutil.56-59), the flake's ffmpeg is 8 and podio parses its output,
-    and the shipped dylibs carry no LC_RPATH to find a libavutil with
-    anyway. Only this one message is filtered; everything else still surfaces.
+    (libavutil.56-59), the flake's ffmpeg is newer and podio parses its
+    output, and the shipped dylibs carry no LC_RPATH to find a libavutil
+    with anyway. Only this one message is filtered; everything else still surfaces.
     """
     with warnings.catch_warnings():
         # (?s) so . spans newlines: filterwarnings anchors its pattern at the

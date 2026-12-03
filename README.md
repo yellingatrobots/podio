@@ -29,7 +29,6 @@ podio bumper intro.wav         # record a bumper
 The video editor does the synchronization and the cuts. Export a `.mov` with
 PCM audio from it. Then the AAC of the master is the only lossy encode of the
 audio. Refer to
-[ADR 0005](docs/adr/0005-takes-leave-podio-at-delivery-loudness.md) and
 [ADR 0006](docs/adr/0006-podio-masters-the-nle-export.md).
 
 ## Documents
@@ -175,6 +174,16 @@ network.
   Then each file goes through its own process, and a failure of one file does
   not stop the other files. The intermediate files are in a temporary
   directory.
+- **All the settings are examined first.** Before `prep` starts, it reads the
+  rig, the `audio.toml` and the word list of each file, and it makes each
+  stage. An unknown key, a value that ffmpeg does not accept, or an RNNoise
+  model that is not there stops the command before the first file.
+- **A complete file or no file.** podio writes an output file with a temporary
+  name and gives it its name only when it is complete. A failure does not
+  leave a part of a file.
+- **The audio stays in the pipe.** The tone step sends the take from one
+  ffmpeg process to a second one in small blocks. podio does not hold a full
+  take in memory, and the number of channels does not change.
 - **The version is in one file.** `src/podio/__init__.py` holds `__version__`,
   and hatchling and `flake.nix` read it from there.
 

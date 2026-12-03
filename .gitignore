@@ -25,8 +25,9 @@ venv/
 
 # outputs
 manifest*.json
-*.transcript.json
-audio.analysis.toml
+*_manifest.json
+*_transcript.json
+audio_analysis.toml
 
 # rnnoise models
 *.rnnn

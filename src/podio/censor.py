@@ -15,21 +15,21 @@ from .transcribe import Transcriber
 from .wordlist import WordList
 
 
-def manifest_path(episode_dir: Path, take_name: str) -> Path:
-    return Path(episode_dir) / f"{take_name}_manifest.json"
+def manifest_path(directory: Path, take_name: str) -> Path:
+    return Path(directory) / f"{take_name}_manifest.json"
 
 
-def transcript_path(episode_dir: Path, take_name: str) -> Path:
-    return Path(episode_dir) / f"{take_name}_transcript.json"
+def transcript_path(directory: Path, take_name: str) -> Path:
+    return Path(directory) / f"{take_name}_transcript.json"
 
 
-def censored_path(episode_dir: Path, take_name: str) -> Path:
-    return Path(episode_dir) / f"{take_name}_censored.wav"
+def censored_path(directory: Path, take_name: str) -> Path:
+    return Path(directory) / f"{take_name}_censored.wav"
 
 
 def detect_into(
-    prepped: Path,
-    episode_dir: Path,
+    cleaned: Path,
+    directory: Path,
     take_name: str,
     wordlist: WordList,
     transcriber: Transcriber,
@@ -37,21 +37,22 @@ def detect_into(
     inset: float,
     min_confidence: float,
 ) -> tuple[Path, int]:
-    """Transcribe `prepped`, write the manifest and transcript, return (path, spans)."""
+    """Transcribe `cleaned`, write the manifest and transcript into
+    `directory`, return (manifest path, spans)."""
     # Handed the cleaned take as it is: a transcriber owns the decode its model
     # needs, and WhisperX already shells out to ffmpeg for mono 16 kHz. Doing it
     # here as well only wrote a temp copy for WhisperX to convert a second time.
     transcript, manifest = transcribe_and_detect(
-        str(prepped), transcriber, wordlist,
+        str(cleaned), transcriber, wordlist,
         inset=inset, min_confidence=min_confidence,
     )
 
-    written = manifest_path(episode_dir, take_name)
+    written = manifest_path(directory, take_name)
     _ = written.write_text(manifest.to_json())
-    _ = transcript_path(episode_dir, take_name).write_text(transcript.to_json())
+    _ = transcript_path(directory, take_name).write_text(transcript.to_json())
     return written, len(manifest.spans)
 
 
-def splice(prepped: Path, manifest: Path, episode_dir: Path, take_name: str) -> Path:
-    """Render the censored take from a manifest and the prepped audio."""
-    return render_file(prepped, manifest, censored_path(episode_dir, take_name))
+def splice(cleaned: Path, manifest: Path, directory: Path, take_name: str) -> Path:
+    """Render the censored take from a manifest and the cleaned take."""
+    return render_file(cleaned, manifest, censored_path(directory, take_name))
