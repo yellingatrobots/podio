@@ -265,7 +265,7 @@ def decode_chunks(source, *, frame_bytes: int) -> Iterator[bytes]:
     assert frame_bytes % SAMPLE_BYTES == 0
     command = decode_command(Path(source))
     with tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors)
+        process = _start(subprocess.Popen, command, stdout=subprocess.PIPE, stderr=errors)
         assert process.stdout is not None
         try:
             while chunk := process.stdout.read(SPLICE_CHUNK_FRAMES * frame_bytes):
@@ -283,8 +283,9 @@ def decode_chunks(source, *, frame_bytes: int) -> Iterator[bytes]:
 def feed(command: list[str], chunks: Iterable[bytes]) -> None:
     """Run ffmpeg, writing `chunks` to its stdin as they are produced."""
     with tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors
+        process = _start(
+            subprocess.Popen, command,
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors,
         )
         assert process.stdin is not None
         try:
@@ -458,12 +459,28 @@ def whole(destination: Path) -> Iterator[Path]:
         partial.unlink(missing_ok=True)
 
 
+def _start(starter, command: list[str], **options):
+    """Start ffmpeg with `starter`, or say plainly that there is none to start.
+
+    The only failure here that a person can fix: every other one is ffmpeg's
+    own, and ffmpeg reports it.
+    """
+    try:
+        return starter(command, **options)
+    except (FileNotFoundError, PermissionError) as error:
+        raise RuntimeError(
+            f"cannot run ffmpeg ({command[0]}: {error.strerror}); install an "
+            f"ffmpeg with the OpenAL capture device, or set ${FFMPEG_VARIABLE} "
+            f"to the path of one"
+        ) from None
+
+
 def _execute(
     command: list[str], stdin: bytes | None = None
 ) -> subprocess.CompletedProcess:
     """Run ffmpeg, optionally feeding it `stdin`. Pipes stay binary; only the
     diagnostics ffmpeg writes are decoded, and never strictly."""
-    result = subprocess.run(command, input=stdin, capture_output=True)
+    result = _start(subprocess.run, command, input=stdin, capture_output=True)
     if result.returncode != 0:
         raise RuntimeError(
             f"ffmpeg failed:\n  {' '.join(command)}\n\n{_text(result.stderr).strip()}"
@@ -489,7 +506,7 @@ def probe(command: list[str]) -> str:
     the result here, so the exit status is not consulted — and which stream it
     arrives on depends on which backend answered, so both are read.
     """
-    result = subprocess.run(command, capture_output=True)
+    result = _start(subprocess.run, command, capture_output=True)
     return _text(result.stdout) + _text(result.stderr)
 
 
@@ -500,7 +517,7 @@ def attach(command: list[str]) -> int:
     end of, so ffmpeg keeps the streams: its running counter is the feedback
     that the microphone is live, and its stdin is what `q` stops it with.
     """
-    return subprocess.run(command).returncode
+    return _start(subprocess.run, command).returncode
 
 
 def run_stdout(command: list[str]) -> str:

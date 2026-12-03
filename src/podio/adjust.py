@@ -14,8 +14,13 @@ from typing import List, Sequence
 from .manifest import CensorSpan
 
 
+#: Seconds each edge of a span moves inward, so that the first sound and the
+#: last sound of the word stay audible.
+INSET_SECONDS = 0.03
+
+
 def adjust_spans(
-    spans: Sequence[CensorSpan], inset: float = 0.03
+    spans: Sequence[CensorSpan], inset: float = INSET_SECONDS
 ) -> List[CensorSpan]:
     """Inset each span, drop collapsed ones, and merge overlaps."""
     inset_spans: List[CensorSpan] = []

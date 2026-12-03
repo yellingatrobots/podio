@@ -17,6 +17,13 @@ from typing import Iterator, List, Protocol
 from .manifest import Word
 
 
+#: What detection runs with unless told otherwise. `base.en` is the fast
+#: model; `large-v3` hears more and takes longer.
+MODEL = "base.en"
+ASR_DEVICE = "cpu"
+LANGUAGE = "en"
+
+
 @contextmanager
 def _heartbeat(label: str, interval: float = 15.0) -> Iterator[None]:
     """Print `label` with elapsed seconds every `interval` while the block runs.
@@ -84,10 +91,10 @@ class WhisperXTranscriber:
 
     def __init__(
         self,
-        model_size: str = "base.en",
-        device: str = "cpu",
+        model_size: str = MODEL,
+        device: str = ASR_DEVICE,
         compute_type: str = "int8",
-        language: str = "en",
+        language: str = LANGUAGE,
         threads: int = 8,
     ):
         self.model_size = model_size

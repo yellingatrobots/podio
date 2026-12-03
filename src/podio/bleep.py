@@ -181,5 +181,25 @@ def render_file(
 
 
 def _load_spans(manifest_path) -> list[tuple[float, float]]:
-    data = json.loads(Path(manifest_path).read_text())
-    return [(s["start"], s["end"]) for s in data.get("spans", [])]
+    """The (start, end) of every span in a manifest, which a person may have
+    edited. Raises ValueError, naming the file, for what is not a manifest."""
+    path = Path(manifest_path)
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path}: not JSON: {error}") from None
+    spans = data.get("spans") if isinstance(data, dict) else None
+    if not isinstance(spans, list):
+        raise ValueError(f"{path}: a manifest has a list of spans under \"spans\"")
+    bounds = []
+    for number, span in enumerate(spans, start=1):
+        try:
+            start, end = float(span["start"]), float(span["end"])
+        except (KeyError, TypeError, ValueError):
+            start = end = math.nan
+        if not (math.isfinite(start) and math.isfinite(end)):
+            raise ValueError(
+                f"{path}: span {number} needs a start and an end, in seconds"
+            )
+        bounds.append((start, end))
+    return bounds

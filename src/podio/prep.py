@@ -24,7 +24,9 @@ from .config import Take, load_take
 from .deliver import measure
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
 from .stages import check_chain
-from .transcribe import WhisperXTranscriber
+from .adjust import INSET_SECONDS
+from .detect import MIN_CONFIDENCE
+from .transcribe import ASR_DEVICE, LANGUAGE, WhisperXTranscriber
 from .wordlist import WordList
 
 OUTPUT_SUFFIX = "_prepped"
@@ -150,10 +152,12 @@ def prep_one(job: Job) -> Path:
         # apart.
         censored = "not bleeped"
         if job.wordlist:
-            transcriber = WhisperXTranscriber(model_size=job.model, device="cpu", language="en")
+            transcriber = WhisperXTranscriber(
+                model_size=job.model, device=ASR_DEVICE, language=LANGUAGE
+            )
             manifest, spans = censor.detect_into(
                 audio, work, name, WordList.from_file(job.wordlist), transcriber,
-                inset=0.03, min_confidence=0.0,
+                inset=INSET_SECONDS, min_confidence=MIN_CONFIDENCE,
             )
             report(f"{name:6} detected {spans} span(s)")
             audio = censor.splice(audio, manifest, work, name)

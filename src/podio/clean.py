@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import ffmpeg
 from .config import Take
-from .deliver import Leveled, Loudness, level
+from .deliver import Leveled, Loudness, level, unsettled
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, Measured
 from .stages import build_chain
 
@@ -47,6 +47,8 @@ def process(take: Take, rnnoise_models: Path, workdir: Path, output: Path) -> Re
         f"  gain {leveled.gain_db:+.1f} dB"
         f"  ->  I {out.integrated_lufs:6.1f} LUFS  TP {out.true_peak_db:5.1f} dB"
     )
+    if not leveled.settled:
+        report(f"{take.name:6} WARN  {unsettled(leveled)}")
     return Result(take, chain, measured, leveled, output)
 
 
@@ -69,6 +71,8 @@ def write_sidecar(path: Path, results: list[Result]):
             f"integrated_lufs = {r.measured.integrated_lufs}",
             f"true_peak_db = {r.measured.true_peak_db}",
             f"gain_db = {r.leveled.gain_db:.2f}",
+            f"leveling_settled = {str(r.leveled.settled).lower()}",
+            f"audio_delay_frames = {r.take.audio_delay_frames}",
             f"delivered_lufs = {r.leveled.rendered.integrated_lufs}",
             f"delivered_true_peak_db = {r.leveled.rendered.true_peak_db}",
         ]

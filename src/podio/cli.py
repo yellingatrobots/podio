@@ -12,13 +12,15 @@ import textwrap
 from pathlib import Path
 
 from . import __version__, capture, ffmpeg, master, prep
-from .bleep import render_file
+from .adjust import INSET_SECONDS
+from .bleep import TONE_HZ, render_file
 from .clean import measure_chain, process, report
 from .config import EPISODE_CONFIG, episode_template, find_takes, load_take
+from .deliver import unsettled
+from .detect import MIN_CONFIDENCE, transcribe_and_detect
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
-from .detect import transcribe_and_detect
 from .stages import check_chain
-from .transcribe import WhisperXTranscriber
+from .transcribe import ASR_DEVICE, LANGUAGE, MODEL, WhisperXTranscriber
 from .wordlist import WordList
 
 #: Defaults shipped with the tool, used unless an episode names its own.
@@ -31,22 +33,17 @@ RIGS = DATA / "rigs"
 
 def _cmd_prep(args) -> int:
     """Prep every file given: validated together, then run independently."""
-    try:
-        jobs = prep.plan(
-            args.files,
-            rigs=args.rigs,
-            rig=args.rig,
-            bleep=not args.no_bleep,
-            wordlist=args.wordlist,
-            default_wordlist=WORDLIST,
-            model=args.model,
-            rnnoise_models=args.models,
-            keep_temp=args.keep_temp,
-        )
-    except ValueError as error:
-        report(f"error: {error}")
-        return 1
-
+    jobs = prep.plan(
+        args.files,
+        rigs=args.rigs,
+        rig=args.rig,
+        bleep=not args.no_bleep,
+        wordlist=args.wordlist,
+        default_wordlist=WORDLIST,
+        model=args.model,
+        rnnoise_models=args.models,
+        keep_temp=args.keep_temp,
+    )
     failed = prep.run(jobs, args.jobs or len(jobs))
     if failed:
         report(f"error: {failed} of {len(jobs)} file(s) failed")
@@ -64,11 +61,7 @@ def _cmd_master(args) -> int:
     if out.resolve() == source.resolve():
         report(f"error: {out} is the file to master; name another with --out")
         return 1
-    try:
-        result = master.master(source, out, compress=not args.no_compress)
-    except (ValueError, RuntimeError) as error:
-        report(f"error: {error}")
-        return 1
+    result = master.master(source, out, compress=not args.no_compress)
 
     rendered, delivered = result.leveled.rendered, result.delivered
     report(
@@ -79,6 +72,8 @@ def _cmd_master(args) -> int:
         f"  ->  encoded I {delivered.integrated_lufs:6.1f} LUFS"
         f"  TP {delivered.true_peak_db:5.1f} dB"
     )
+    if not result.leveled.settled:
+        report(f"master WARN  {unsettled(result.leveled)}")
     if not meets_delivery(delivered.integrated_lufs, delivered.true_peak_db):
         report(
             f"master WARN  {out.name} is I {delivered.integrated_lufs:.1f} LUFS"
@@ -115,11 +110,7 @@ def _cmd_devices(args) -> int:
     The numbers are podio's own, not the backend's, so that the same number
     means the same thing here as it does to `podio bumper --device`.
     """
-    try:
-        backend, devices = capture.discover()
-    except ValueError as error:
-        report(f"error: {error}")
-        return 1
+    backend, devices = capture.discover()
 
     report(f"capture devices ({backend.format}):")
     for device in devices:
@@ -144,24 +135,26 @@ def _cmd_bumper(args) -> int:
         report(f"error: {out} is already here; pass --force to record over it")
         return 1
 
-    try:
-        backend, devices = capture.discover()
-        device = capture.resolve_device(args.device, devices, backend)
-    except ValueError as error:
-        report(f"error: {error}")
-        return 1
+    backend, devices = capture.discover()
+    device = capture.resolve_device(args.device, devices, backend)
 
     known = next(
         (d.name for d in devices if d.spec == device),
         device or "the system's own microphone",
     )
     report(f"recording {out} from {known} — press q to stop")
+    command = capture.record_command(backend, device, out, overwrite=args.force)
     try:
-        ffmpeg.attach(capture.record_command(backend, device, out))
+        status = ffmpeg.attach(command)
     except KeyboardInterrupt:
         # ffmpeg took the same interrupt and closed the file on its way out.
-        pass
+        status = 0
 
+    if status != 0:
+        # With --force a file was here before, so the file alone proves nothing.
+        report(f"error: ffmpeg stopped with an error (exit {status}); "
+               f"{out} is not a finished recording")
+        return 1
     if not out.exists():
         report("error: nothing was recorded")
         return 1
@@ -171,22 +164,18 @@ def _cmd_bumper(args) -> int:
 
 def _cmd_clean(args) -> int:
     """Clean and level each file on its own, with no detection or bleep."""
-    try:
-        takes = [load_take(Path(f), args.rigs, args.rig) for f in args.files]
-        for take in takes:
-            check_chain(take.chain, args.models)
-        for take in takes:
-            if args.dry_run:
-                _, chain = measure_chain(take, args.models)
-                report(f"{take.name:6} chain {chain}")
-                continue
-            out = Path(take.source).with_name(f"{take.name}_cleaned.wav")
-            with tempfile.TemporaryDirectory(prefix="podio_") as tmp:
-                process(take, args.models, Path(tmp), out)
-            print(f"wrote {out}")
-    except (ValueError, RuntimeError) as error:
-        report(f"error: {error}")
-        return 1
+    takes = [load_take(Path(f), args.rigs, args.rig) for f in args.files]
+    for take in takes:
+        check_chain(take.chain, args.models)
+    for take in takes:
+        if args.dry_run:
+            _, chain = measure_chain(take, args.models)
+            report(f"{take.name:6} chain {chain}")
+            continue
+        out = Path(take.source).with_name(f"{take.name}_cleaned.wav")
+        with tempfile.TemporaryDirectory(prefix="podio_") as tmp:
+            process(take, args.models, Path(tmp), out)
+        print(f"wrote {out}")
     return 0
 
 
@@ -234,15 +223,11 @@ def _cmd_mux(args) -> int:
     video = Path(args.video)
     out = Path(args.out) if args.out else video.with_name(f"{video.stem}_muxed.mov")
     frames = args.audio_delay_frames
-    try:
-        delay = frames / ffmpeg.frame_rate(video) if frames else 0.0
-        if frames:
-            report(f"audio delayed {frames} frame(s), {delay * 1000:+.1f} ms")
-        with ffmpeg.whole(out) as written:
-            ffmpeg.encode_video(video, args.audio, written, audio_delay_s=delay)
-    except (ValueError, RuntimeError) as error:
-        report(f"error: {error}")
-        return 1
+    delay = frames / ffmpeg.frame_rate(video) if frames else 0.0
+    if frames:
+        report(f"audio delayed {frames} frame(s), {delay * 1000:+.1f} ms")
+    with ffmpeg.whole(out) as written:
+        ffmpeg.encode_video(video, args.audio, written, audio_delay_s=delay)
     print(f"wrote {out}")
     return 0
 
@@ -326,23 +311,26 @@ def build_parser() -> argparse.ArgumentParser:
     def add_detect_arguments(group, *, wordlist_default, wordlist_help):
         group.add_argument("--wordlist", default=wordlist_default, help=wordlist_help)
         group.add_argument(
-            "--model", default="base.en",
-            help="WhisperX model (default base.en; large-v3 for higher accuracy)",
+            "--model", default=MODEL,
+            help=f"WhisperX model (default {MODEL}; large-v3 for higher accuracy)",
         )
         group.add_argument(
-            "--asr-device", default="cpu",
-            help="where WhisperX runs: cpu or cuda (default cpu)",
+            "--asr-device", default=ASR_DEVICE,
+            help=f"where WhisperX runs: cpu or cuda (default {ASR_DEVICE})",
         )
         group.add_argument(
-            "--language", default="en", help="the language spoken (default en)"
+            "--language", default=LANGUAGE,
+            help=f"the language spoken (default {LANGUAGE})",
         )
         group.add_argument(
-            "--min-confidence", type=float, default=0.0,
-            help="drop words heard below this ASR confidence (default 0: keep all)",
+            "--min-confidence", type=float, default=MIN_CONFIDENCE,
+            help=f"drop words heard below this ASR confidence "
+                 f"(default {MIN_CONFIDENCE:g}: keep all)",
         )
         group.add_argument(
-            "--inset", type=float, default=0.03,
-            help="seconds to shrink each span edge inward (default 0.03)",
+            "--inset", type=float, default=INSET_SECONDS,
+            help=f"seconds to shrink each span edge inward "
+                 f"(default {INSET_SECONDS:g})",
         )
 
     p_prep = command(
@@ -374,9 +362,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="files to prep at once (default: all of them)")
     p_prep.add_argument("--keep-temp", type=Path, default=None, metavar="DIR",
                         help="keep the intermediates of each file in DIR/NAME")
-    p_prep.add_argument("--model", default="base.en",
-                        help="WhisperX model (default base.en; large-v3 for "
-                             "higher accuracy)")
+    p_prep.add_argument("--model", default=MODEL,
+                        help=f"WhisperX model (default {MODEL}; large-v3 for "
+                             f"higher accuracy)")
     p_prep.add_argument("--wordlist", type=Path, default=None,
                         help="wordlist to bleep (default: audio.toml's [censor] "
                              "wordlist, else the one podio ships)")
@@ -455,7 +443,8 @@ def build_parser() -> argparse.ArgumentParser:
         nothing.
 
         Recorded raw, at the rate prep writes. To bring it to the takes'
-        loudness: 'podio prep OUT --no-bleep'. Press q to stop. An existing OUT is kept unless --force.
+        loudness: 'podio prep OUT --no-bleep'. Press q to stop. An existing
+        OUT is kept unless --force.
         """,
     )
     p_bumper.add_argument(
@@ -560,8 +549,8 @@ def build_parser() -> argparse.ArgumentParser:
              f"anything else has to encode the audio to AAC",
     )
     p_bleep.add_argument(
-        "--freq", type=float, default=1000.0,
-        help="the tone's frequency in Hz (default 1000)",
+        "--freq", type=float, default=TONE_HZ,
+        help=f"the tone's frequency in Hz (default {TONE_HZ:g})",
     )
     p_bleep.set_defaults(func=_cmd_bleep)
 
@@ -617,8 +606,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    """Run one command. What a person can put right is one `error:` line.
+
+    ValueError is what podio refuses: a file, a setting, a manifest.
+    RuntimeError is what ffmpeg refused, with what it said. OSError is a file
+    that is not there or cannot be written. Anything else is a fault in
+    podio, and keeps its traceback.
+    """
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (ValueError, RuntimeError, OSError) as error:
+        report(f"error: {error}")
+        return 1
 
 
 if __name__ == "__main__":
