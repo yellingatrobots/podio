@@ -19,14 +19,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__, censor, ffmpeg
-from .adjust import INSET_SECONDS
 from .clean import process, report, write_sidecar
 from .config import Take, load_take
 from .deliver import measure
-from .detect import MIN_CONFIDENCE
+from .detect import Detection
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
 from .stages import check_chain
-from .transcribe import ASR_DEVICE, LANGUAGE, WhisperXTranscriber
+from .transcribe import WhisperXTranscriber
 from .wordlist import WordList
 
 OUTPUT_SUFFIX = "_prepped"
@@ -42,7 +41,7 @@ class Job:
     output: Path
     #: None when nothing is to be bleeped.
     wordlist: Path | None
-    model: str
+    detection: Detection
     rnnoise_models: Path
     #: Where intermediates are kept; None throws them away.
     keep: Path | None
@@ -64,7 +63,7 @@ def plan(
     bleep: bool,
     wordlist: Path | None,
     default_wordlist: Path,
-    model: str,
+    detection: Detection,
     rnnoise_models: Path,
     keep_temp: Path | None,
 ) -> list[Job]:
@@ -92,7 +91,7 @@ def plan(
             WordList.from_file(chosen)
         keep = keep_temp / take.name if keep_temp else None
         jobs.append(Job(
-            take, media, output_path(media), chosen, model, rnnoise_models, keep,
+            take, media, output_path(media), chosen, detection, rnnoise_models, keep,
             audio_delay_s=_audio_delay_s(take, media),
         ))
 
@@ -153,12 +152,14 @@ def prep_one(job: Job) -> Path:
         # apart.
         censored = "not bleeped"
         if job.wordlist:
+            detection = job.detection
             transcriber = WhisperXTranscriber(
-                model_size=job.model, device=ASR_DEVICE, language=LANGUAGE
+                model_size=detection.model, device=detection.asr_device,
+                language=detection.language,
             )
             manifest, spans = censor.detect_into(
                 audio, work, name, WordList.from_file(job.wordlist), transcriber,
-                inset=INSET_SECONDS, min_confidence=MIN_CONFIDENCE,
+                inset=detection.inset, min_confidence=detection.min_confidence,
             )
             report(f"{name:6} detected {spans} span(s)")
             audio = censor.splice(audio, manifest, work, name)
@@ -204,8 +205,9 @@ def run(jobs: list[Job], parallel: int) -> int:
     One at a time runs in this process. More each get their own: WhisperX and
     ffmpeg hold the GIL or a subprocess, so threads would gain nothing.
     """
+    assert parallel >= 1
     failed = 0
-    if parallel <= 1 or len(jobs) <= 1:
+    if parallel == 1 or len(jobs) <= 1:
         for job in jobs:
             failed += _report_failure(job, lambda job=job: prep_one(job))
         return failed

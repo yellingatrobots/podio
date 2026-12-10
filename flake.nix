@@ -104,6 +104,7 @@
           '';
           meta = old.meta // {
             description = "Clean, level and censor podcast recordings, ready for production";
+            license = lib.licenses.lgpl3Plus;
             mainProgram = "podio";
           };
         });

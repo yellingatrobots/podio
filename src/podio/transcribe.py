@@ -7,6 +7,7 @@ ML stack is only touched when actually transcribing.
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -15,7 +16,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Protocol
 
-from .manifest import Word
+from . import ffmpeg
+from .manifest import Char, Word
 
 #: What detection runs with unless told otherwise. `base.en` is the fast
 #: model; `large-v3` hears more and takes longer.
@@ -70,6 +72,27 @@ def _without_torchcodec_warning() -> Iterator[None]:
         yield
 
 
+@contextmanager
+def podio_ffmpeg_on_path() -> Iterator[None]:
+    """Put podio's own ffmpeg first on PATH while the block runs.
+
+    `whisperx.load_audio` runs a bare `ffmpeg`, so without this it decodes
+    with whatever the machine has, and a machine with none fails there.
+    """
+    chosen = ffmpeg.executable()
+    if os.path.dirname(chosen) == "":
+        yield
+        return
+    before = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join(
+        part for part in (os.path.dirname(chosen), before) if part
+    )
+    try:
+        yield
+    finally:
+        os.environ["PATH"] = before
+
+
 class Transcriber(Protocol):
     """Turns an audio file into timestamped words.
 
@@ -110,7 +133,8 @@ class WhisperXTranscriber:
             # WhisperX operates on a loaded waveform, not a path. load_audio
             # shells out to ffmpeg for mono 16 kHz PCM, which is the decode this
             # model wants — nothing upstream needs to prepare the take for it.
-            audio = whisperx.load_audio(audio_path)
+            with podio_ffmpeg_on_path():
+                audio = whisperx.load_audio(audio_path)
 
             model = whisperx.load_model(
                 self.model_size,
@@ -127,21 +151,53 @@ class WhisperXTranscriber:
             )
             with _heartbeat("aligning word timestamps"):
                 aligned = whisperx.align(
-                    result["segments"], align_model, meta, audio, self.device
+                    result["segments"], align_model, meta, audio, self.device,
+                    return_char_alignments=True,
                 )
+        return words_from_segments(aligned["segments"])
 
-        words: list[Word] = []
-        for segment in aligned["segments"]:
-            for w in segment.get("words", []):
-                # Alignment can drop timestamps for non-speech tokens; skip them.
-                if "start" not in w or "end" not in w:
-                    continue
-                words.append(
-                    Word(
-                        text=w["word"],
-                        start=float(w["start"]),
-                        end=float(w["end"]),
-                        confidence=float(w.get("score", 1.0)),
-                    )
-                )
-        return words
+
+def words_from_segments(segments: list[dict]) -> list[Word]:
+    """The words of WhisperX's aligned segments, each with its characters.
+
+    A segment lists its words, and with `return_char_alignments` its
+    characters, spaces included: each run of characters between spaces is
+    one word, in order. Where the runs do not spell the words, the segment's
+    words get no characters, and a stem in them is bleeped whole.
+    """
+    words: list[Word] = []
+    for segment in segments:
+        listed = segment.get("words", [])
+        runs = _character_runs(segment.get("chars") or [])
+        if [run_text for run_text, _ in runs] != [w["word"] for w in listed]:
+            runs = [("", ())] * len(listed)
+        for w, (_, chars) in zip(listed, runs, strict=True):
+            # Alignment can drop timestamps for non-speech tokens; skip them.
+            if "start" not in w or "end" not in w:
+                continue
+            words.append(Word(
+                text=w["word"],
+                start=float(w["start"]),
+                end=float(w["end"]),
+                confidence=float(w.get("score", 1.0)),
+                chars=chars,
+            ))
+    return words
+
+
+def _character_runs(chars: list[dict]) -> list[tuple[str, tuple[Char, ...]]]:
+    """WhisperX's characters split at whitespace: (text, characters) a word."""
+    runs: list[tuple[str, tuple[Char, ...]]] = []
+    current: list[Char] = []
+    for c in [*chars, {"char": " "}]:
+        if c["char"].isspace():
+            if current:
+                runs.append(("".join(x.text for x in current), tuple(current)))
+                current = []
+            continue
+        current.append(Char(
+            c["char"],
+            float(c["start"]) if "start" in c else None,
+            float(c["end"]) if "end" in c else None,
+        ))
+    return runs

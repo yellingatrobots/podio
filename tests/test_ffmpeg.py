@@ -40,6 +40,18 @@ def test_executable_falls_back_when_the_baked_path_has_gone(tmp_path, monkeypatc
     assert executable() == "ffmpeg"
 
 
+def test_falling_back_says_so_once(tmp_path, monkeypatch, capsys):
+    """The fallback runs a different ffmpeg from the one podio was tested
+    against; that is said, not hidden, and said once, not per command."""
+    gone = tmp_path / "gone" / "ffmpeg"
+    monkeypatch.setenv(FFMPEG_VARIABLE, str(gone))
+    executable()
+    executable()
+    err = capsys.readouterr().err
+    assert err.count(str(gone)) == 1
+    assert FFMPEG_VARIABLE in err
+
+
 def test_commands_run_the_resolved_executable(tmp_path, monkeypatch):
     baked = tmp_path / "ffmpeg"
     baked.write_text("#!/bin/sh\n")

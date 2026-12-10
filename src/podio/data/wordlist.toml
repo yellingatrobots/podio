@@ -1,36 +1,26 @@
-# The wordlist: terms to censor, and the words that must never be censored.
+# The wordlist: what to censor, and the words that must never be censored.
 #
-# Matching is whole-word (or whole-phrase), case- and punctuation-insensitive.
-# A term containing spaces is matched as a phrase; longer phrases win over
-# shorter overlapping ones.
+# Matching ignores case and the punctuation around a word.
 #
-# allowlist: whole words that must NEVER be censored, even if a term would
-# match — the guard against the Scunthorpe problem for edge cases you find.
+# allowlist: whole words that must NEVER be censored, even if a term or a
+# stem would match — the guard against the Scunthorpe problem for edge cases
+# you find.
 
-allowlist = ["class", "assassin", "cockpit", "shiitake"]
+allowlist = ["class", "assassin", "cockpit", "shiitake", "shitake", "mishit", "mishits"]
 
-# Each form of a word is its own term: matching is whole-word, so "fuck" does
-# not find "fucks".
+# stems: matched anywhere inside a word, and only the stem's own letters are
+# bleeped. "shitbird" is heard as a tone and then "bird"; "motherfucking" as
+# "mother", a tone, and "ing". A stem covers every form of its word, so the
+# forms are not listed. List a stem only when no word you want to keep has it
+# inside: "cock" would find "cockpit" and "peacock". Put such a word under
+# terms, or the words to keep in the allowlist.
+stems = ["fuck", "shit"]
+
+# terms: matched as whole words only, and the whole word is bleeped. A term
+# containing spaces is matched as a phrase; longer phrases win over shorter
+# overlapping ones. Each form of a word is its own term: "asshole" does not
+# find "assholes".
 terms = [
-  "dipshit",
-  "dipshits",
-  "fuck",
-  "fucks",
-  "fucking",
-  "fucked",
-  "fucker",
-  "fuckers",
-  "motherfucker",
-  "motherfuckers",
-  "motherfucked",
-  "motherfucking",
-  "shit",
-  "shits",
-  "shit's",
-  "shitbird",
-  "shitting",
-  "shitty",
-  "bullshit",
   "cunt",
   "cocksucker",
   "asshole",

@@ -202,5 +202,12 @@ def _load_spans(manifest_path) -> list[tuple[float, float]]:
             raise ValueError(
                 f"{path}: span {number} needs a start and an end, in seconds"
             )
+        # Such a span covers no sample: left in, it would bleep nothing and
+        # say nothing, and a hand edit that swapped the two would go unseen.
+        if end <= start:
+            raise ValueError(
+                f"{path}: span {number} ends at or before its start "
+                f"({start:g} to {end:g})"
+            )
         bounds.append((start, end))
     return bounds

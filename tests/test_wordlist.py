@@ -68,14 +68,15 @@ def test_the_shipped_wordlist_loads_and_respects_its_allowlist():
     assert find_spans(words("the", "class", "cockpit"), wordlist) == []
 
 
-@pytest.mark.parametrize("form", [
-    "fucks", "fuckers", "motherfuckers", "motherfucking", "assholes", "shitty",
-    "bullshit",
+@pytest.mark.parametrize("form, term", [
+    ("fucks", "fuck"), ("fuckers", "fuck"), ("motherfuckers", "fuck"),
+    ("motherfucking", "fuck"), ("shitty", "shit"), ("bullshit", "shit"),
+    ("assholes", "assholes"),
 ])
-def test_the_shipped_wordlist_has_the_other_forms_of_its_words(form):
-    """Whole-word matching finds only the forms that are listed."""
+def test_the_shipped_wordlist_has_the_other_forms_of_its_words(form, term):
+    """A stem finds every form of its word; a whole term only the forms listed."""
     wordlist = WordList.from_file(cli.WORDLIST)
-    assert [s.term for s in find_spans(words("oh", form.capitalize() + ","), wordlist)] == [form]
+    assert [s.term for s in find_spans(words("oh", form.capitalize() + ","), wordlist)] == [term]
 
 
 # A wordlist that loads but censors something other than what was written is
@@ -112,3 +113,106 @@ def test_a_wordlist_file_that_cannot_be_read_as_one_names_the_file(tmp_path):
     path.write_text("terms = [\n")
     with pytest.raises(ValueError, match="words.toml: "):
         WordList.from_file(path)
+
+
+# Stems: matched inside a word, and only their letters are bleeped.
+
+from podio.manifest import Char  # noqa: E402
+
+STEMS = WordList.from_dict({
+    "allowlist": ["shitake"],
+    "terms": ["shitbird", "son of a bitch"],
+    "stems": ["shit", "bitch"],
+})
+
+
+def timed(text: str, start: float, step: float = 0.1) -> Word:
+    """A word whose every character is `step` seconds long."""
+    chars = tuple(
+        Char(c, round(start + i * step, 3), round(start + (i + 1) * step, 3))
+        for i, c in enumerate(text)
+    )
+    return Word(text=text, start=start, end=chars[-1].end, chars=chars)
+
+
+def test_a_stem_at_the_start_bleeps_only_its_letters():
+    [span] = find_spans([timed("shitbird", 2.0)], STEMS)
+    assert (span.start, span.end) == (2.0, 2.4)
+    assert span.term == "shit"
+    assert span.source_text == "shitbird"
+    assert (span.start_inside_word, span.end_inside_word) == (False, True)
+
+
+def test_a_stem_at_the_end_bleeps_only_its_letters():
+    [span] = find_spans([timed("bullshit", 0.0)], STEMS)
+    assert (span.start, span.end) == (0.4, 0.8)
+    assert (span.start_inside_word, span.end_inside_word) == (True, False)
+
+
+def test_punctuation_around_the_word_does_not_move_the_stem():
+    [span] = find_spans([timed("Shitbird!", 0.0)], STEMS)
+    assert (span.start, span.end) == (0.0, 0.4)
+
+
+def test_a_stem_twice_in_a_word_is_two_spans():
+    spans = find_spans([timed("shitshit", 0.0)], STEMS)
+    assert [(s.start, s.end) for s in spans] == [(0.0, 0.4), (0.4, 0.8)]
+
+
+def test_a_word_that_is_only_the_stem_is_bleeped_whole():
+    [span] = find_spans([timed("Shit.", 1.0)], STEMS)
+    assert (span.start, span.end) == (1.0, 1.4)
+    assert (span.start_inside_word, span.end_inside_word) == (False, False)
+
+
+def test_a_word_with_no_character_times_is_bleeped_whole():
+    """Too much is bleeped rather than too little."""
+    [span] = find_spans([Word("shitbird", 2.0, 2.8)], STEMS)
+    assert (span.start, span.end) == (2.0, 2.8)
+    assert (span.start_inside_word, span.end_inside_word) == (False, False)
+
+
+def test_untimed_characters_in_the_stem_take_their_times_from_the_rest():
+    word = timed("shitbird", 0.0)
+    chars = list(word.chars)
+    chars[3] = Char("t", None, None)
+    [span] = find_spans([Word(word.text, word.start, word.end, chars=tuple(chars))],
+                        STEMS)
+    assert (span.start, span.end) == (0.0, 0.3)
+
+
+def test_a_stem_with_no_timed_character_bleeps_the_whole_word():
+    word = Word("shitbird", 2.0, 2.8,
+                chars=tuple(Char(c, None, None) for c in "shitbird"))
+    [span] = find_spans([word], STEMS)
+    assert (span.start, span.end) == (2.0, 2.8)
+
+
+def test_the_allowlist_keeps_a_word_that_holds_a_stem():
+    assert find_spans([timed("shitake", 0.0)], STEMS) == []
+
+
+def test_a_phrase_wins_over_a_stem_inside_it():
+    ws = [timed(w, float(i)) for i, w in enumerate(["son", "of", "a", "bitch"])]
+    [span] = find_spans(ws, STEMS)
+    assert span.term == "son of a bitch"
+
+
+def test_a_stem_wins_over_a_whole_term_it_is_part_of():
+    [span] = find_spans([timed("shitbird", 0.0)], STEMS)
+    assert span.term == "shit"
+
+
+def test_no_stem_no_substring_match():
+    assert find_spans([timed("shitbird", 0.0)],
+                      WordList.from_dict({"terms": ["shit"]})) == []
+
+
+@pytest.mark.parametrize("stems, complaint", [
+    (["two words"], "one word"),
+    (["!!"], "no letters or digits"),
+    ("shit", "list of words"),
+])
+def test_a_stem_that_is_not_one_word_is_refused(stems, complaint):
+    with pytest.raises(ValueError, match=complaint):
+        WordList.from_dict({"terms": [], "stems": stems})

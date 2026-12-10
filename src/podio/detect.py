@@ -7,14 +7,27 @@ here that knows what its model wants.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from .adjust import INSET_SECONDS, adjust_spans
 from .manifest import Manifest, Transcript
-from .transcribe import Transcriber
+from .transcribe import ASR_DEVICE, LANGUAGE, MODEL, Transcriber
 from .wordlist import WordList, find_spans
 
 #: The ASR confidence below which a detected word is dropped. Zero keeps
 #: every word: nothing reviews what is dropped, so dropping is not the default.
 MIN_CONFIDENCE = 0.0
+
+
+@dataclass(frozen=True)
+class Detection:
+    """How words are found: the model, where it runs, and what is kept."""
+
+    model: str = MODEL
+    asr_device: str = ASR_DEVICE
+    language: str = LANGUAGE
+    inset: float = INSET_SECONDS
+    min_confidence: float = MIN_CONFIDENCE
 
 
 def transcribe_and_detect(

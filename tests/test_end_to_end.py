@@ -187,3 +187,138 @@ def test_mux_names_its_output_after_the_source_when_not_told(tmp_path):
     assert main(["debug", "mux", str(tmp_path / "episode.mp4"),
                  str(tmp_path / "alex_censored.wav")]) == 0
     assert (tmp_path / "episode_muxed.mov").exists()
+
+
+class OneWordTranscriber:
+    """Hears one word to bleep, from 1.0 s to 1.5 s."""
+
+    def __init__(self, **_options):
+        pass
+
+    def transcribe(self, audio_path: str):
+        from podio.manifest import Word
+        return [Word(text="Damn!", start=1.0, end=1.5, confidence=0.9)]
+
+
+@pytest.fixture
+def one_word(monkeypatch, tmp_path):
+    monkeypatch.setattr("podio.cli.WhisperXTranscriber", OneWordTranscriber)
+    words = tmp_path / "words.toml"
+    words.write_text('terms = ["damn"]\n')
+    return ["--wordlist", str(words)]
+
+
+def max_volume_between(path: Path, start: float, end: float) -> float:
+    output = ffmpeg.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+         "-af", f"atrim={start}:{end},volumedetect", "-f", "null", "-"]
+    )
+    return float(output.split("max_volume:")[1].split("dB")[0])
+
+
+def test_censor_bleeps_a_wav_and_touches_nothing_else(tmp_path, one_word, capsys):
+    make_take(tmp_path / "alex.wav")
+
+    assert main(["censor", str(tmp_path / "alex.wav"), *one_word]) == 0
+
+    out = tmp_path / "alex_censored.wav"
+    # The tone peaks at -16 dBFS; the take under it is a -38 dBFS sine.
+    assert max_volume_between(out, 1.1, 1.4) == pytest.approx(-16.0, abs=0.5)
+    assert max_volume_between(out, 3.0, 4.0) == pytest.approx(
+        max_volume_between(tmp_path / "alex.wav", 3.0, 4.0), abs=0.2
+    )
+    # Not cleaned and not leveled: the loudness away from the span is the take's.
+    assert streams_of(out) == ["pcm_s24le,audio"]
+    err = capsys.readouterr().err
+    assert "damn" in err and "1.03" in err
+
+
+def test_censor_keeps_the_picture_of_a_video(tmp_path, one_word):
+    make_video(tmp_path / "episode.mp4")
+
+    assert main(["censor", str(tmp_path / "episode.mp4"), *one_word]) == 0
+
+    out = tmp_path / "episode_censored.mov"
+    assert streams_of(out) == ["mpeg4,video", "pcm_s24le,audio"]
+    assert frames_of(out) == frames_of(tmp_path / "episode.mp4")
+
+
+def test_censor_writes_where_it_is_told(tmp_path, one_word):
+    make_take(tmp_path / "alex.wav")
+    out = tmp_path / "bleeped.wav"
+
+    assert main(["censor", str(tmp_path / "alex.wav"), "--out", str(out),
+                 *one_word]) == 0
+    assert out.exists()
+    assert not (tmp_path / "alex_censored.wav").exists()
+
+
+def test_censor_never_writes_over_its_source(tmp_path, one_word, capsys):
+    make_take(tmp_path / "alex.wav")
+    before = (tmp_path / "alex.wav").read_bytes()
+
+    assert main(["censor", str(tmp_path / "alex.wav"),
+                 "--out", str(tmp_path / "alex.wav"), *one_word]) == 1
+    assert "name another with --out" in capsys.readouterr().err
+    assert (tmp_path / "alex.wav").read_bytes() == before
+
+
+def test_censor_refuses_a_bad_wordlist_before_it_transcribes(
+    tmp_path, monkeypatch, capsys
+):
+    class NoTranscriber:
+        def __init__(self, **_options):
+            raise AssertionError("transcribed before the wordlist was read")
+
+    monkeypatch.setattr("podio.cli.WhisperXTranscriber", NoTranscriber)
+    make_take(tmp_path / "alex.wav")
+    (tmp_path / "words.toml").write_text('term = ["damn"]\n')
+
+    assert main(["censor", str(tmp_path / "alex.wav"),
+                 "--wordlist", str(tmp_path / "words.toml")]) == 1
+    assert "unknown setting term" in capsys.readouterr().err
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav", "words.toml"]
+
+
+def fails_after_writing(monkeypatch, target: str, path_argument: int):
+    """Replace `target` with a writer that leaves part of its output, then fails."""
+    def partial(*args, **_kwargs):
+        Path(args[path_argument]).write_bytes(b"part of a file")
+        raise RuntimeError("ffmpeg stopped")
+    monkeypatch.setattr(target, partial)
+
+
+def test_debug_clean_that_fails_leaves_no_file(episode, monkeypatch):
+    fails_after_writing(monkeypatch, "podio.clean.level", 2)
+    assert clean(episode) == 1
+    assert sorted(p.name for p in episode.iterdir()) == ["alex.wav", "rigs"]
+
+
+def test_debug_bleep_that_fails_leaves_no_file(tmp_path, monkeypatch):
+    make_take(tmp_path / "alex.wav")
+    (tmp_path / "m.json").write_text('{"spans": []}')
+    fails_after_writing(monkeypatch, "podio.cli.render_file", 2)
+    assert main(["debug", "bleep", str(tmp_path / "alex.wav"), str(tmp_path / "m.json"),
+                 "--out", str(tmp_path / "out.wav")]) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav", "m.json"]
+
+
+def test_debug_normalize_that_fails_leaves_no_file(tmp_path, monkeypatch):
+    make_take(tmp_path / "alex.wav")
+    fails_after_writing(monkeypatch, "podio.ffmpeg.normalize", 1)
+    assert main(["debug", "normalize", str(tmp_path / "alex.wav"),
+                 "--out", str(tmp_path / "out.wav")]) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav"]
+
+
+def test_debug_detect_writes_both_files_or_neither(tmp_path, monkeypatch):
+    make_take(tmp_path / "alex.wav")
+    monkeypatch.setattr("podio.cli.WhisperXTranscriber", OneWordTranscriber)
+
+    def broken(_self, indent=2):
+        raise ValueError("no transcript")
+    monkeypatch.setattr("podio.manifest.Transcript.to_json", broken)
+
+    assert main(["debug", "detect", str(tmp_path / "alex.wav"),
+                 "--out", str(tmp_path / "alex_manifest.json")]) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav"]

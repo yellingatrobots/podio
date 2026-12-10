@@ -21,6 +21,7 @@ EPISODE.mov (the export) ──▶ gain ──▶ bus compressor ──▶ -16 L
 ```sh
 podio prep ian.mp4 josh.mp4    # the two files at the same time
 podio master episode.mov       # the export of the video editor
+podio censor clip.mp4          # only the tones: no chain, no loudness change
 podio init                     # write audio.toml: all the settings as comments
 podio devices                  # the microphones
 podio bumper intro.wav         # record a bumper
@@ -93,7 +94,9 @@ copy in the profile hides the other copy on the `PATH`.
 
 `$PODIO_FFMPEG` is in the build, thus podio always finds the correct ffmpeg. A
 directory of an episode is outside the development shell, and the `ffmpeg` on
-that `PATH` is the ffmpeg of the machine.
+that `PATH` is the ffmpeg of the machine. WhisperX also uses the ffmpeg of
+`$PODIO_FFMPEG`. If the file of `$PODIO_FFMPEG` is not there, podio uses the
+ffmpeg on the `PATH` and tells you.
 
 ### Why the tests use one exact ffmpeg
 
@@ -151,9 +154,9 @@ build, thus `--asr-device cuda` does not operate.
 There is one environment and one interpreter (Python 3.12, in
 `.python-version`). WhisperX is a necessary
 dependency (approximately 1.1 GB, mostly torch), because the censor function is
-part of the pass. The first detection downloads the model data (approximately
-141 MB for the default `base.en`). Subsequent detections do not use the
-network.
+part of the pass. The first detection downloads the model data, approximately
+500 MB: 141 MB for the default `base.en` and 361 MB for the alignment model.
+Subsequent detections do not use the network.
 
 ## Design notes
 
@@ -167,6 +170,11 @@ network.
   (`wordlist.py`), the adjustment of the spans (`adjust.py`), the levels
   (`levels.py`), and the tone (`bleep.bleep_pcm`) are pure functions. Their
   tests do not use audio or a model.
+- **A stem gets the tone on its letters only.** A term is a full word, and
+  the tone goes on the full word. A stem is a part of a word, and the tone
+  goes only on the letters of the stem: "shitbird" becomes a tone and then
+  "bird". WhisperX gives the time of each letter. If a word has no letter
+  times, the tone goes on the full word.
 - **The manifest has no audio.** Detection makes an edit list. A different step
   reads that list and makes the audio.
 - **One gain change and a limiter.** podio brings each take, and the master,
@@ -182,7 +190,8 @@ network.
   model that is not there stops the command before the first file.
 - **A complete file or no file.** podio writes an output file with a temporary
   name and gives it its name only when it is complete. A failure does not
-  leave a part of a file.
+  leave a part of a file. The recording of `podio bumper` is the only
+  exception.
 - **The audio stays in the pipe.** The tone step sends the take from one
   ffmpeg process to a second one in small blocks. podio does not hold a full
   take in memory, and the number of channels does not change.
@@ -210,5 +219,25 @@ went from −58.8 dB to −93.3 dB. This episode used the earlier working level 
 
 ## License
 
-MIT — refer to [LICENSE](LICENSE). It is permissive. You must keep the notice
-of copyright and the notice of permission in all copies.
+Copyright (C) 2026 Joshua Reynolds
+
+podio is free software. You can give it to other persons and change it. The
+conditions are those of the GNU Lesser General Public License, version 3 or
+(if you prefer) a later version. The Free Software Foundation publishes this
+license.
+
+podio has NO WARRANTY, and no implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. Refer to the license for the details.
+
+The text of the license is in [COPYING.LESSER](COPYING.LESSER). It adds
+permissions to the GNU General Public License, version 3, and that text is in
+[COPYING](COPYING). The identifier of the license is `LGPL-3.0-or-later`.
+
+- A different program can use podio and have a different license.
+- If you change podio and give the changed version to other persons, you must
+  give them the source of the changed version with this license.
+- You must keep the notice of copyright and the two license files in all
+  copies.
+
+The versions before 0.8.0 had the MIT license. That license stays in
+operation for those versions.

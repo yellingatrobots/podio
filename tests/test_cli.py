@@ -25,10 +25,23 @@ def help_text(capsys):
 
 def test_the_overview_lists_the_primary_commands_and_points_at_debug(help_text):
     overview = help_text()
-    for command in ("prep", "master", "devices", "bumper", "debug"):
+    for command in ("prep", "master", "censor", "devices", "bumper", "debug"):
         assert f"podio {command}" in overview
     for step in ("clean", "detect", "bleep", "mux", "normalize"):
         assert f"podio {step}" not in overview
+
+
+@pytest.mark.parametrize("step", ["clean", "detect", "bleep", "mux", "normalize"])
+def test_the_overview_names_every_debug_step(help_text, step):
+    assert f"podio debug {step}" in help_text()
+
+
+def test_censor_takes_one_file_and_the_detection_options():
+    args = build_parser().parse_args(["censor", "intro.m4a"])
+    assert str(args.file) == "intro.m4a"
+    assert args.out is None
+    assert args.model == transcribe.MODEL
+    assert args.inset == adjust.INSET_SECONDS
 
 
 @pytest.mark.parametrize("old", ["run", "finish", "clean", "detect",
@@ -127,6 +140,9 @@ def test_no_ffmpeg_to_run_is_an_error_that_says_how_to_get_one(
     ('{"spans": [{"start": 1, "end": 2}, {"start": "x", "end": 2}]}', "span 2 needs"),
     ('{"spans": [3]}', "span 1 needs"),
     ('{"spans": [{"start": 1, "end": NaN}]}', "span 1 needs"),
+    ('{"spans": [{"start": 2, "end": 1}]}', "span 1 ends at or before its start"),
+    ('{"spans": [{"start": 1, "end": 2}, {"start": 3, "end": 3}]}',
+     "span 2 ends at or before its start"),
 ])
 def test_a_manifest_that_is_not_one_is_an_error_before_anything_is_decoded(
     tmp_path, capsys, manifest, complaint
@@ -140,6 +156,22 @@ def test_a_manifest_that_is_not_one_is_an_error_before_anything_is_decoded(
                  "--out", str(tmp_path / "out.wav")]) == 1
     assert complaint in one_error_line(capsys)
     assert not (tmp_path / "out.wav").exists()
+
+
+@pytest.mark.parametrize("jobs", ["0", "-1", "two"])
+def test_prep_jobs_is_a_positive_number(jobs):
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["prep", "-j", jobs, "ian.wav"])
+
+
+def test_prep_takes_every_detection_option():
+    args = build_parser().parse_args([
+        "prep", "ian.wav", "--asr-device", "cuda", "--language", "nl",
+        "--min-confidence", "0.5", "--inset", "0.01",
+    ])
+    assert (args.asr_device, args.language) == ("cuda", "nl")
+    assert (args.min_confidence, args.inset) == (0.5, 0.01)
+    assert args.wordlist is None
 
 
 def test_a_wordlist_that_is_not_there_is_an_error(tmp_path, capsys):

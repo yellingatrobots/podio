@@ -35,9 +35,5 @@ lint:
 #
 # One-shot: detect + render so you can just hear it
 censor audio out="censored.wav" model="base.en":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    tmp="$(mktemp -d)"
-    {{podio}} debug detect "{{audio}}" --out "$tmp/manifest.json" --model {{model}}
-    {{podio}} debug bleep "{{audio}}" "$tmp/manifest.json" --out "{{out}}"
-    echo "wrote {{out}}  (play it: afplay {{out}})"
+    {{podio}} censor "{{audio}}" --out "{{out}}" --model {{model}}
+    @echo "play it: afplay {{out}}"

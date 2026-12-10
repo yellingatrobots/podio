@@ -185,7 +185,7 @@ def _reject_unknown(table: Spec, allowed: set[str], path: Path, where: str) -> N
 #: Files a take can be. A video and a .wav of the same name are one take.
 MEDIA_SUFFIXES = {".wav", ".mp4", ".mov", ".mkv", ".m4v"}
 #: What podio itself writes beside the takes. Never a take.
-WRITTEN_SUFFIXES = ("_prepped", "_cleaned", "_muxed", "_mastered")
+WRITTEN_SUFFIXES = ("_prepped", "_cleaned", "_muxed", "_mastered", "_censored")
 WRITTEN_STEMS = {"censored", "normalized"}
 
 

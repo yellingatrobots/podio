@@ -54,7 +54,8 @@ _Avoid_: environment, noise, room
 **Prep**:
 The whole pass on one source file: clean, level to delivery loudness, detect,
 bleep, and put the audio back in the source's container. Every other step is an
-intermediate of it, and runs on its own only to debug.
+intermediate of it, and runs on its own only to debug — except that `podio
+censor` detects and bleeps a file that needs nothing else.
 _Avoid_: process, run, finish, pipeline
 
 **Cleaned Take**:
@@ -65,7 +66,9 @@ _Avoid_: clean track, processed file, mixed
 **Censored Take**:
 A cleaned take with every span in its manifest replaced by the tone, the tone
 crossed over with the take at each edge. It has the channels of the cleaned
-take. An intermediate: prep puts it back into the source's container.
+take. An intermediate: prep puts it back into the source's container. `podio
+censor` writes one from a file it neither cleans nor levels, as
+`NAME_censored.wav`, or `NAME_censored.mov` over a picture.
 _Avoid_: final, master, bleeped file
 
 **Prepped Take**:
@@ -130,16 +133,26 @@ re-tuned by hand. The noise floor is the only reference there is.
 _Avoid_: dynamic, adaptive, computed
 
 **Wordlist**:
-The configurable set of terms to censor, with an allowlist of whole words that
-must never be censored whatever else matches. Matching is whole-word or
-whole-phrase and case- and punctuation-insensitive, never substrings.
+The configurable set of terms and stems to censor, with an allowlist of whole
+words that must never be censored whatever else matches. A term matches a
+whole word or a whole phrase, case- and punctuation-insensitive, never a
+substring.
 _Avoid_: blocklist, dictionary, banned words, filter
+
+**Stem**:
+A wordlist entry that matches inside a word, and whose own letters are all
+that is censored: "shitbird" is heard as the tone and then "bird". The one
+exception to whole-word matching, and so listed only when no word worth
+keeping holds it. Wins over a term for the same word; loses to a phrase and
+to the allowlist.
+_Avoid_: prefix, root, substring, partial match
 
 **Span**:
 One region of a take to be censored — a start and an end, with the term that
 matched, the surrounding text, and the confidence it was heard with. Timed
 against the take, so it survives being reviewed and edited by hand. Spans
-that overlap or touch are one span.
+that overlap or touch are one span. A span of a stem covers the stem's
+letters, not the word, and its edge inside the word is not moved inward.
 _Avoid_: region, segment, cut, mute, hit
 
 **Manifest**:

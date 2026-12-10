@@ -20,6 +20,8 @@ the [README](../README.md).
 | delivery loudness | −16 LUFS integrated, with peaks below −1 dBTP.                        |
 | noise floor       | The level of the quiet parts of a take.                               |
 | span              | A start time and an end time. podio puts a tone on this part.         |
+| term              | A word or a phrase in the word list. The tone goes on all of it.      |
+| stem              | A part of a word in the word list. The tone goes only on this part.   |
 | manifest          | A JSON file with all the spans of one take.                           |
 | transcript        | A JSON file with each word of a take and its times.                   |
 | bumper            | A recorded introduction, transition, or end message.                  |
@@ -51,7 +53,8 @@ This installation does not include ffmpeg. Install ffmpeg with the OpenAL
 capture device, or set `PODIO_FFMPEG` to the path of an ffmpeg.
 
 The model data of WhisperX is necessary. The first detection downloads
-approximately 141 MB. Subsequent detections do not use the network.
+approximately 500 MB: 141 MB for the transcription model `base.en` and 361 MB
+for the alignment model. Subsequent detections do not use the network.
 
 To show the version, use this command:
 
@@ -362,6 +365,36 @@ voice becomes dull, do not increase `intensity` more. Increase `frequency` to
 `podio prep` censors each take after it sets the loudness. To prepare a take
 and not censor it, use `--no-bleep`.
 
+### Censor one file only
+
+To put tones on a file and do nothing more, use `podio censor`. Use it for a
+clip, a bumper, or a file that another tool cleaned:
+
+```sh
+podio censor clip.mp4               # writes clip_censored.mov
+podio censor intro.m4a              # writes intro_censored.wav
+podio censor intro.m4a --out a.wav  # writes a.wav
+```
+
+podio does these steps on the file:
+
+1. It transcribes the audio and finds the words of the word list.
+2. It puts a tone on each word that it found. It does not change the other
+   samples.
+
+`podio censor` does not apply a chain, does not change the loudness, and does
+not move the audio. It does not read a rig or an `audio.toml`. The word list is
+the included list, or the file of `--wordlist`.
+
+A file with a picture becomes a `.mov` file with the same picture and 24-bit
+PCM audio. A file with no picture becomes a 24-bit `.wav` file with the rate
+and the channels of the source. podio shows the time and the term of each span
+that it censored.
+
+To examine the spans before podio puts the tones on the file, use
+`podio debug detect` and then `podio debug bleep`. Refer to the next
+subsection.
+
 ### The manifest
 
 A span in the manifest has this form:
@@ -372,9 +405,17 @@ A span in the manifest has this form:
   "end": 12.71,
   "term": "fuck",
   "source_text": "Fuck!",
-  "confidence": 0.98
+  "confidence": 0.98,
+  "start_inside_word": false,
+  "end_inside_word": false
 }
 ```
+
+`term` is the term or the stem that podio found. `source_text` is the word
+that the speaker said. `start_inside_word` and `end_inside_word` are `true`
+when that end of the span is in the middle of a word. This occurs with a stem.
+When you change a manifest, only `start` and `end` are necessary. `end` must
+be more than `start`, or podio gives an error message.
 
 To correct a manifest, do these steps:
 
@@ -406,19 +447,57 @@ To correct a manifest, do these steps:
 
 ### The word list
 
-The included word list is `src/podio/data/wordlist.toml`. It has the terms and
-an `allowlist` of words that podio must not censor.
+The included word list is `src/podio/data/wordlist.toml`. It has three keys:
 
-podio finds a full word or a full phrase. It ignores the case and the
-punctuation. It does not find a part of a word, thus the words "class",
-"assassin", and "cockpit" are safe.
+| Key         | Contents                                                              |
+| ----------- | --------------------------------------------------------------------- |
+| `terms`     | Words and phrases. podio puts the tone on the full word or phrase.    |
+| `stems`     | Parts of words. podio puts the tone only on the letters of the stem.  |
+| `allowlist` | Words that podio must not censor.                                     |
 
-Each form of a word is a different term. The term `fuck` does not find
-"fucks", thus the list has the two terms.
+```toml
+allowlist = ["class", "cockpit", "shitake"]
+stems = ["fuck", "shit"]
+terms = ["cunt", "asshole", "assholes", "son of a bitch"]
+```
+
+podio ignores the case and the punctuation.
+
+A term finds a full word or a full phrase. It does not find a part of a word,
+thus the words "class", "assassin", and "cockpit" are safe. Each form of a
+word is a different term. The term `asshole` does not find "assholes", thus
+the list has the two terms.
+
+A stem finds its letters in all the words that contain them. The tone goes
+only on those letters:
+
+| The speaker says | You hear             |
+| ---------------- | -------------------- |
+| "shitbird"       | tone, "bird"         |
+| "bullshit"       | "bull", tone         |
+| "motherfucking"  | "mother", tone, "ing" |
+
+A stem finds all the forms of a word, thus it is not necessary to list them.
+But a stem also finds the words that you want to keep. The stem `cock` finds
+"cockpit" and "peacock". Use a stem only if no such word is possible, or put
+each such word in the `allowlist`. If you are not sure, use terms.
+
+podio applies these rules in this sequence:
+
+1. A word in the `allowlist` is never censored.
+2. A phrase has priority over a stem.
+3. A stem has priority over a term. If the word list has the stem `shit` and
+   the term `shitbird`, the tone goes only on "shit".
+
+WhisperX gives the time of each letter, and podio uses these times to find
+the stem in the audio. If WhisperX has no time for the letters of a word,
+podio puts the tone on the full word.
 
 To use a different list, give the file in `audio.toml`, or use the `--wordlist`
-option. A word list has only the keys `terms` and `allowlist`. podio gives an
-error message for a different key, and for a term that has no letters.
+option. A word list has only the keys `terms`, `stems`, and `allowlist`. The
+key `terms` is necessary, but it can be empty. podio gives an error message
+for a different key, for a term or a stem that has no letters, and for a stem
+that has more than one word.
 
 ### The tone
 
@@ -430,7 +509,7 @@ At each end of a span, the speech decreases and the tone increases during
 5 ms. Thus the tone does not start or stop with a click.
 
 To change the frequency of the tone, use the `--freq` option of
-`podio debug bleep`. The default is 1000 Hz.
+`podio censor` or `podio debug bleep`. The default is 1000 Hz.
 
 ## 8. Correct a problem in the sound
 
@@ -492,8 +571,8 @@ when you connect a device. A name is more stable:
 podio bumper --device "RØDE PodMic USB"
 ```
 
-`podio bumper` is the only command that does not write over its output file. To
-record over a file, use the `--force` option. If ffmpeg stops with an error,
+`podio bumper` does not write over its output file. To record over a file, use
+the `--force` option. If ffmpeg stops with an error,
 podio gives an error message and the file is not a complete recording.
 
 ## 10. Master the edit
@@ -543,6 +622,7 @@ of one hour with two channels, their total size is approximately 2.4 GB.
 | ----------------------- | ------------------------------------------------------------------- |
 | `podio prep FILE...`    | Makes each file ready for the video editor.                         |
 | `podio master FILE`     | Masters the export of the video editor. Writes `FILE_mastered.mp4`. |
+| `podio censor FILE`     | Puts the tones on one file and does nothing more.                   |
 | `podio init [FILE...]`  | Writes an `audio.toml` with all the settings as comments.           |
 | `podio devices`         | Shows the microphones of this machine.                              |
 | `podio bumper [OUT]`    | Records a bumper.                                                   |
@@ -557,29 +637,31 @@ of one hour with two channels, their total size is approximately 2.4 GB.
 | Option             | Default           | Function                                                    |
 | ------------------ | ----------------- | ----------------------------------------------------------- |
 | `--no-bleep`       | off               | Do not transcribe and do not put tones on the audio.        |
-| `-j`, `--jobs`     | all the files     | The number of files at the same time.                       |
+| `-j`, `--jobs`     | all the files     | The number of files at the same time: 1 or more.            |
 | `--keep-temp`      | none              | Keep the intermediate files in this directory.              |
-| `--model`          | `base.en`         | The WhisperX model. `large-v3` is more accurate but slower. |
 | `--wordlist`       | the included list | A different word list for all the files.                    |
 | `--rigs`           | the included rigs | The directory of the rig files. Also in `debug clean`.      |
 | `--rig`            | the name of the file | The rig for all the files. Also in `debug clean`.        |
 | `--rnnoise-models` | `$RNNOISE_MODELS` | The directory of the `.rnnn` files. Also in `debug clean`.  |
 
-### Options of debug detect
+`podio prep` also has the options of the detection. Refer to the next table.
+
+### Options of the detection: prep, censor and debug detect
 
 | Option             | Default           | Function                                                    |
 | ------------------ | ----------------- | ----------------------------------------------------------- |
-| `--out`            | `manifest.json`   | The manifest file. The transcript gets a related name.      |
-| `--wordlist`       | the included list | A different word list.                                      |
+| `--out`            | `manifest.json`   | `debug detect` only: the manifest file. The transcript gets a related name. |
+| `--wordlist`       | the included list | A different word list. For `prep`, refer to the table above. |
 | `--inset`          | `0.03`            | Decrease each span by this quantity of seconds at each end. |
 | `--min-confidence` | `0.0`             | Remove the detections below this value.                     |
-| `--model`          | `base.en`         | The WhisperX model.                                         |
+| `--model`          | `base.en`         | The WhisperX model. `large-v3` is more accurate but slower. |
 | `--asr-device`     | `cpu`             | The processor for WhisperX: `cpu` or `cuda`.                |
 | `--language`       | `en`              | The language of the speech.                                 |
 
 The `--inset` option keeps the first sound and the last sound of the word
-audible. A span that becomes empty is removed. Two spans that touch become one
-span. `podio prep` uses the defaults.
+audible. It does not move the end of a span that is in the middle of a word,
+because then a part of the stem would be audible. A span that becomes empty
+is removed. Two spans that touch become one span.
 
 ### Other options
 
@@ -587,6 +669,8 @@ span. `podio prep` uses the defaults.
 | ----------------- | ----------- | --------------------- | ------------------------------------------ |
 | `master`          | `--no-compress` | off               | Do not apply the compressor.               |
 | `master`          | `--out`     | `FILE_mastered.mp4`   | The output file.                           |
+| `censor`          | `--out`     | `FILE_censored.mov` or `FILE_censored.wav` | The output file.      |
+| `censor`          | `--freq`    | `1000`                | The frequency of the tone in Hz.           |
 | `debug clean`     | `--dry-run` | off                   | Measure and show the chain. Write nothing. |
 | `debug bleep`     | `--out`     | `censored.wav`        | The output file.                           |
 | `debug bleep`     | `--freq`    | `1000`                | The frequency of the tone in Hz.           |

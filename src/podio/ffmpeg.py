@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import wave
 from collections.abc import Iterable, Iterator
@@ -76,9 +77,25 @@ def executable() -> str:
     store path moves whenever the flake is updated, and a stale install should
     still clean an episode. What actually matters about the build is checked
     where it is needed, so nothing dangerous gets through by falling back.
+    The fallback is reported once per path, because the ffmpeg that then runs
+    is not the one podio was tested against.
     """
     chosen = os.environ.get(FFMPEG_VARIABLE)
-    return (chosen and shutil.which(chosen)) or "ffmpeg"
+    found = chosen and shutil.which(chosen)
+    if found:
+        return found
+    if chosen and chosen not in _REPORTED_MISSING:
+        _REPORTED_MISSING.add(chosen)
+        print(
+            f"podio: ${FFMPEG_VARIABLE} names {chosen}, which is not there; "
+            f"using the ffmpeg on PATH. Reinstall podio to use its own.",
+            file=sys.stderr,
+        )
+    return "ffmpeg"
+
+
+#: The stale $PODIO_FFMPEG paths already reported, so each is said once.
+_REPORTED_MISSING: set[str] = set()
 
 
 def parse_noise_floor(output: str) -> float:

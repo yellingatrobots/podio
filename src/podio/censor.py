@@ -14,6 +14,18 @@ from .detect import transcribe_and_detect
 from .transcribe import Transcriber
 from .wordlist import WordList
 
+OUTPUT_SUFFIX = "_censored"
+
+
+def output_path(source: Path, *, has_picture: bool) -> Path:
+    """Where `podio censor` writes `source`, bleeped and otherwise as it was.
+
+    A picture goes into a .mov, the container that keeps the audio PCM; audio
+    alone is written as a .wav, whatever it came in.
+    """
+    suffix = ".mov" if has_picture else ".wav"
+    return source.with_name(f"{source.stem}{OUTPUT_SUFFIX}{suffix}")
+
 
 def manifest_path(directory: Path, take_name: str) -> Path:
     return Path(directory) / f"{take_name}_manifest.json"

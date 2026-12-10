@@ -64,7 +64,8 @@ def test_a_take_with_no_rig_of_its_name_lists_the_rigs_to_choose_from(tmp_path):
 
 def test_the_takes_are_the_media_podio_did_not_write_one_per_name(tmp_path):
     touch(tmp_path, "josh.mp4", "josh.wav", "ian.mov", "ian_prepped.mov",
-          "josh_cleaned.wav", "josh_muxed.mov", "notes.txt", EPISODE_CONFIG)
+          "josh_cleaned.wav", "josh_muxed.mov", "ian_censored.mov", "notes.txt",
+          EPISODE_CONFIG)
 
     assert [p.name for p in find_takes(tmp_path)] == ["ian.mov", "josh.mp4"]
 

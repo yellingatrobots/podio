@@ -5,19 +5,20 @@ the real WhisperX transcriber is constructed.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
 import textwrap
 from pathlib import Path
 
-from . import __version__, capture, ffmpeg, master, prep
+from . import __version__, capture, censor, ffmpeg, master, prep
 from .adjust import INSET_SECONDS
 from .bleep import TONE_HZ, render_file
 from .clean import measure_chain, process, report
 from .config import EPISODE_CONFIG, episode_template, find_takes, load_take
 from .deliver import unsettled
-from .detect import MIN_CONFIDENCE, transcribe_and_detect
+from .detect import MIN_CONFIDENCE, Detection, transcribe_and_detect
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
 from .stages import check_chain
 from .transcribe import ASR_DEVICE, LANGUAGE, MODEL, WhisperXTranscriber
@@ -40,7 +41,10 @@ def _cmd_prep(args) -> int:
         bleep=not args.no_bleep,
         wordlist=args.wordlist,
         default_wordlist=WORDLIST,
-        model=args.model,
+        detection=Detection(
+            model=args.model, asr_device=args.asr_device, language=args.language,
+            inset=args.inset, min_confidence=args.min_confidence,
+        ),
         rnnoise_models=args.models,
         keep_temp=args.keep_temp,
     )
@@ -81,6 +85,37 @@ def _cmd_master(args) -> int:
             f"{TARGET_LUFS:g} LUFS / {TRUE_PEAK_LIMIT_DB:g} dBTP"
         )
     print(f"wrote {out}")
+    return 0
+
+
+def _cmd_censor(args) -> int:
+    """Bleep one file as it is: no chain, no leveling, the picture copied."""
+    source = args.file
+    if not source.is_file():
+        report(f"error: no file at {source}")
+        return 1
+    out = args.out or censor.output_path(
+        source, has_picture=ffmpeg.has_picture(source)
+    )
+    if out.resolve() == source.resolve():
+        report(f"error: {out} is the file to censor; name another with --out")
+        return 1
+    # Read before the model loads: a bad wordlist costs a second, not minutes.
+    wordlist = WordList.from_file(args.wordlist)
+    transcriber = WhisperXTranscriber(
+        model_size=args.model, device=args.asr_device, language=args.language
+    )
+    with tempfile.TemporaryDirectory(prefix="podio_") as tmp:
+        manifest, spans = censor.detect_into(
+            source, Path(tmp), source.stem, wordlist, transcriber,
+            inset=args.inset, min_confidence=args.min_confidence,
+        )
+        for span in json.loads(manifest.read_text())["spans"]:
+            report(f"  {span['start']:9.2f} – {span['end']:9.2f}  {span['term']}"
+                   f"  (heard {span['source_text']!r})")
+        with ffmpeg.whole(out) as written:
+            render_file(source, manifest, written, freq=args.freq)
+    print(f"wrote {out} ({spans} span(s) bleeped)")
     return 0
 
 
@@ -173,8 +208,9 @@ def _cmd_clean(args) -> int:
             report(f"{take.name:6} chain {chain}")
             continue
         out = Path(take.source).with_name(f"{take.name}_cleaned.wav")
-        with tempfile.TemporaryDirectory(prefix="podio_") as tmp:
-            process(take, args.models, Path(tmp), out)
+        with tempfile.TemporaryDirectory(prefix="podio_") as tmp, \
+                ffmpeg.whole(out) as written:
+            process(take, args.models, Path(tmp), written)
         print(f"wrote {out}")
     return 0
 
@@ -195,8 +231,12 @@ def _cmd_detect(args) -> int:
     manifest_path = Path(args.out)
     take_name = manifest_path.stem.removesuffix("_manifest")
     transcript_path = manifest_path.with_name(f"{take_name}_transcript.json")
-    manifest_path.write_text(manifest.to_json())
-    transcript_path.write_text(transcript.to_json())
+    # Both are made before either is written: the two files or neither.
+    manifest_json, transcript_json = manifest.to_json(), transcript.to_json()
+    with ffmpeg.whole(manifest_path) as manifest_written, \
+            ffmpeg.whole(transcript_path) as transcript_written:
+        manifest_written.write_text(manifest_json)
+        transcript_written.write_text(transcript_json)
 
     print(
         f"wrote {manifest_path} ({len(manifest.spans)} span(s) to bleep) "
@@ -206,10 +246,8 @@ def _cmd_detect(args) -> int:
 
 
 def _cmd_bleep(args) -> int:
-    render_file(
-        args.audio, args.manifest, args.out,
-        freq=args.freq,
-    )
+    with ffmpeg.whole(Path(args.out)) as written:
+        render_file(args.audio, args.manifest, written, freq=args.freq)
     print(f"wrote {args.out}")
     return 0
 
@@ -233,7 +271,8 @@ def _cmd_mux(args) -> int:
 
 
 def _cmd_normalize(args) -> int:
-    ffmpeg.normalize(args.audio, args.out)
+    with ffmpeg.whole(Path(args.out)) as written:
+        ffmpeg.normalize(args.audio, written)
     print(f"wrote {args.out}")
     return 0
 
@@ -246,11 +285,18 @@ Make podcast recordings ready for production, and master the edit.
                        ──▶ NAME_prepped.mov or NAME_prepped.wav
   podio master FILE    the NLE's export ──▶ compress ──▶ -16 LUFS
                        ──▶ FILE_mastered.mp4
+  podio censor FILE    bleep one file as it is: no clean, no leveling
+                       ──▶ FILE_censored.wav, or FILE_censored.mov for a video
   podio init [FILE...] write audio.toml: every setting, at its default
   podio devices        list the microphones a bumper can be recorded from
   podio bumper [OUT]   record an intro or outro straight to a 48 kHz wav
 
-  podio debug STEP     run one step of prep on its own
+  podio debug STEP     run one step of prep on its own:
+    podio debug clean      the chain and -16 LUFS, no bleep
+    podio debug detect     transcribe and match ──▶ a manifest to edit
+    podio debug bleep      the tone over each span of a manifest
+    podio debug mux        audio over a video's picture
+    podio debug normalize  16 kHz mono, as WhisperX hears it
 
 'podio COMMAND --help' shows a command's steps and options.
 """
@@ -267,6 +313,17 @@ debug: run one step of prep on its own, to find what went wrong.
   podio debug mux VIDEO AUDIO     audio over the picture ──▶ VIDEO_muxed.mov
   podio debug normalize AUDIO     16 kHz mono, as WhisperX hears it
 """
+
+
+def _positive(text: str) -> int:
+    """A whole number of one or more, for argparse."""
+    try:
+        number = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{number} is not one or more")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -309,7 +366,8 @@ def build_parser() -> argparse.ArgumentParser:
                             "(default: $RNNOISE_MODELS)")
 
     def add_detect_arguments(group, *, wordlist_default, wordlist_help):
-        group.add_argument("--wordlist", default=wordlist_default, help=wordlist_help)
+        group.add_argument("--wordlist", type=Path, default=wordlist_default,
+                           help=wordlist_help)
         group.add_argument(
             "--model", default=MODEL,
             help=f"WhisperX model (default {MODEL}; large-v3 for higher accuracy)",
@@ -342,7 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
             1  clean   the rig's chain, at 48 kHz
             2  level   -16 LUFS integrated, under -1 dBTP
             3  detect  transcribe (WhisperX), match the wordlist
-            4  bleep   a tone over each word found
+            4  bleep   a tone over each word found, or over the stem in it
           ──▶ NAME_prepped.mov (picture copied, 24-bit PCM)
               or NAME_prepped.wav (24-bit, 48 kHz)
 
@@ -358,17 +416,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="an .mp4 (or other video) or a .wav")
     p_prep.add_argument("--no-bleep", action="store_true",
                         help="skip steps 3 and 4: nothing is transcribed or bleeped")
-    p_prep.add_argument("-j", "--jobs", type=int, default=None, metavar="N",
+    p_prep.add_argument("-j", "--jobs", type=_positive, default=None, metavar="N",
                         help="files to prep at once (default: all of them)")
     p_prep.add_argument("--keep-temp", type=Path, default=None, metavar="DIR",
                         help="keep the intermediates of each file in DIR/NAME")
-    p_prep.add_argument("--model", default=MODEL,
-                        help=f"WhisperX model (default {MODEL}; large-v3 for "
-                             f"higher accuracy)")
-    p_prep.add_argument("--wordlist", type=Path, default=None,
-                        help="wordlist to bleep (default: audio.toml's [censor] "
-                             "wordlist, else the one podio ships)")
     add_take_arguments(p_prep)
+    add_detect_arguments(
+        p_prep.add_argument_group("detection (not with --no-bleep)"),
+        wordlist_default=None, wordlist_help="wordlist to bleep (default: "
+        "audio.toml's [censor] wordlist, else the one podio ships)",
+    )
     p_prep.set_defaults(func=_cmd_prep)
 
     p_master = command(
@@ -396,6 +453,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_master.add_argument("--no-compress", action="store_true",
                           help="no bus compressor: level and limit only")
     p_master.set_defaults(func=_cmd_master)
+
+    p_censor = command(
+        "censor",
+        """
+        bleep one file as it is.
+
+          FILE, e.g. a clip, a bumper, a take already mixed elsewhere
+            1  detect  transcribe (WhisperX), match the wordlist
+            2  bleep   a tone over each word found, or over the stem in
+                       it; every other sample is untouched
+          ──▶ FILE_censored.mov (picture copied, 24-bit PCM)
+              or FILE_censored.wav (24-bit, FILE's rate and channels)
+
+        No chain, no leveling and no audio delay: for those, 'podio prep'.
+        No rig or audio.toml is read; --wordlist is the only wordlist. Each
+        span bleeped is listed with its time. To review the spans before
+        any tone goes on, 'podio debug detect' and then 'podio debug bleep'.
+        """,
+    )
+    p_censor.add_argument("file", type=Path, metavar="FILE",
+                          help="any file ffmpeg can decode, with or without a picture")
+    p_censor.add_argument("--out", type=Path, default=None,
+                          help="output file (default: FILE_censored.mov for a "
+                               "video, else FILE_censored.wav)")
+    p_censor.add_argument("--freq", type=float, default=TONE_HZ,
+                          help=f"the tone's frequency in Hz (default {TONE_HZ:g})")
+    add_detect_arguments(
+        p_censor.add_argument_group("detection"),
+        wordlist_default=WORDLIST, wordlist_help="wordlist to censor against "
+        "(default: the one podio ships)",
+    )
+    p_censor.set_defaults(func=_cmd_censor)
 
     p_init = command(
         "init",
@@ -497,10 +586,12 @@ def build_parser() -> argparse.ArgumentParser:
 
           1  transcribe  WhisperX: every word, with its timing (the first run
                          downloads the model)
-          2  match       whole words and phrases from the wordlist, never
-                         substrings; the allowlist is never matched
+          2  match       the wordlist's terms and phrases as whole words,
+                         never substrings; its stems inside a word, on
+                         their own letters; the allowlist is never matched
           3  adjust      drop spans under --min-confidence, shrink each edge
-                         by --inset, merge what still overlaps
+                         by --inset (not an edge inside a word), merge what
+                         still overlaps
           ──▶ OUT (default manifest.json): the spans to bleep
           ──▶ NAME_transcript.json beside it, where NAME is OUT's name
               without _manifest: every word heard

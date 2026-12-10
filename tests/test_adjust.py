@@ -1,3 +1,5 @@
+import pytest
+
 from podio.adjust import adjust_spans
 from podio.manifest import CensorSpan
 
@@ -70,3 +72,27 @@ def test_adjusted_spans_are_in_order_and_never_overlap_or_touch():
             before = any(a <= tick <= b for a, b in kept)
             after = any(s.start <= tick <= s.end for s in out)
             assert before == after
+
+
+def inside(start, end, *, start_inside=False, end_inside=False):
+    return CensorSpan(
+        start=start, end=end, term="shit", source_text="shitbird",
+        confidence=1.0, start_inside_word=start_inside, end_inside_word=end_inside,
+    )
+
+
+def test_an_edge_inside_a_word_is_not_inset():
+    """Moving it in would let the end of the stem through, before 'bird'."""
+    [out] = adjust_spans([inside(1.0, 1.4, end_inside=True)], inset=0.1)
+    assert (out.start, out.end) == pytest.approx((1.1, 1.4))
+    [out] = adjust_spans([inside(1.0, 1.4, start_inside=True)], inset=0.1)
+    assert (out.start, out.end) == pytest.approx((1.0, 1.3))
+
+
+def test_merged_spans_keep_the_outer_edges_kinds():
+    [out] = adjust_spans(
+        [inside(1.0, 1.4, end_inside=True), inside(1.4, 1.8, start_inside=True)],
+        inset=0.0,
+    )
+    assert (out.start, out.end) == (1.0, 1.8)
+    assert (out.start_inside_word, out.end_inside_word) == (False, False)

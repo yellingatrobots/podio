@@ -3,6 +3,8 @@ name = "podio"
 dynamic = ["version"]
 description = "Clean, level and censor podcast recordings, ready for production"
 requires-python = "==3.12.*"
+license = "LGPL-3.0-or-later"
+license-files = ["COPYING", "COPYING.LESSER"]
 # whisperx is not optional: censoring is part of the pass, not an add-on.
 # It brings torch with it — about 1.1 GB installed, which is the price of
 # detection running locally and offline once the weights are cached.

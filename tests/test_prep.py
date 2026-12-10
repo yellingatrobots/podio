@@ -8,6 +8,7 @@ import pytest
 
 from podio import ffmpeg
 from podio.cli import main
+from podio.manifest import Word
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
@@ -377,3 +378,25 @@ def test_a_file_that_fails_leaves_the_earlier_output_and_says_it_is_earlier(
     assert (episode / "josh_prepped.wav").read_bytes() == b"from an earlier run"
     assert sorted(p.name for p in episode.iterdir()) == ["josh.wav", "josh_prepped.wav"]
     assert "josh_prepped.wav is left from an earlier run" in capsys.readouterr().err
+
+
+def test_the_detection_options_reach_the_transcriber_and_the_spans(
+    episode, monkeypatch, capsys
+):
+    heard = {}
+
+    class Recording:
+        def __init__(self, **options):
+            heard.update(options)
+
+        def transcribe(self, _audio_path):
+            # 0.4 confidence: under --min-confidence 0.5, so nothing is bleeped.
+            return [Word(text="fuck", start=1.0, end=1.5, confidence=0.4)]
+
+    monkeypatch.setattr("podio.prep.WhisperXTranscriber", Recording)
+    make_take(episode / "ian.wav")
+
+    assert prep(episode, str(episode / "ian.wav"), "--asr-device", "cuda",
+                "--language", "nl", "--min-confidence", "0.5") == 0
+    assert heard == {"model_size": "base.en", "device": "cuda", "language": "nl"}
+    assert "detected 0 span(s)" in capsys.readouterr().err

@@ -21,10 +21,14 @@ INSET_SECONDS = 0.03
 def adjust_spans(
     spans: Sequence[CensorSpan], inset: float = INSET_SECONDS
 ) -> list[CensorSpan]:
-    """Inset each span, drop collapsed ones, and merge overlaps."""
+    """Inset each span, drop collapsed ones, and merge overlaps.
+
+    An edge inside a word is left where it is; see `CensorSpan`.
+    """
     inset_spans: list[CensorSpan] = []
     for s in spans:
-        start, end = s.start + inset, s.end - inset
+        start = s.start if s.start_inside_word else s.start + inset
+        end = s.end if s.end_inside_word else s.end - inset
         if end - start <= 0:
             continue  # collapsed to nothing after inset — drop it
         inset_spans.append(dataclasses.replace(s, start=start, end=end))
@@ -44,6 +48,9 @@ def _merge_overlaps(spans: list[CensorSpan]) -> list[CensorSpan]:
             merged[-1] = dataclasses.replace(
                 prev,
                 end=max(prev.end, s.end),
+                end_inside_word=(
+                    s.end_inside_word if s.end >= prev.end else prev.end_inside_word
+                ),
                 term=f"{prev.term} {s.term}",
                 source_text=f"{prev.source_text} {s.source_text}",
                 confidence=min(prev.confidence, s.confidence),
