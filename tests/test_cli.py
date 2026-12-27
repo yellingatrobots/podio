@@ -25,8 +25,8 @@ def help_text(capsys):
 
 def test_the_overview_lists_the_primary_commands_and_points_at_debug(help_text):
     overview = help_text()
-    for command in ("prep", "master", "censor", "devices", "bumper", "speech",
-                    "debug"):
+    for command in ("prep", "master", "censor", "tune", "devices", "bumper",
+                    "speech", "debug"):
         assert f"podio {command}" in overview
     for step in ("clean", "detect", "bleep", "mux", "normalize"):
         assert f"podio {step}" not in overview

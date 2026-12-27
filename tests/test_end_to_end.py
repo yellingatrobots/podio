@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 
 from podio import ffmpeg
+from podio.clean import measure_chain
 from podio.cli import main
+from podio.config import Censor, Take
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
@@ -84,6 +86,36 @@ def test_a_dry_run_measures_but_writes_nothing(episode, capsys):
     assert clean(episode, "--dry-run") == 0
     assert sorted(p.name for p in episode.iterdir()) == ["alex.wav", "rigs"]
     assert "chain highpass=f=80" in capsys.readouterr().err
+
+
+#: The room of the takes below: a 1 kHz tone with its peak at -62 dBFS.
+ROOM_DB = -65.0
+ROOM = f"{10 ** (-62 / 20):.6f}*sin(2*PI*1000*t)"
+#: A voice that stops for 0.4 s in each 2 s: no whole second is without it.
+TALK = "0.1*sin(2*PI*220*t)*lt(mod(t,2),1.6)"
+
+
+def floor_of(path: Path, expression: str) -> float:
+    """The noise floor podio measures for 20 s of `expression`."""
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+            # Quoted: the expression has commas, and lavfi reads a bare one as
+            # the end of the filter.
+            "-i", f"aevalsrc='{expression}':s=48000:d=20",
+            "-c:a", "pcm_s24le", str(path),
+        ],
+        check=True,
+    )
+    measured, _ = measure_chain(Take(path.stem, path, [], Censor()), Path(""))
+    return measured.floor_db
+
+
+def test_the_floor_of_a_take_that_talks_most_of_the_time_is_the_room(tmp_path):
+    """A person who talks most of the time leaves short pauses and no whole
+    second of quiet. The floor is the room in the pauses, not the voice."""
+    floor = floor_of(tmp_path / "josh.wav", f"{TALK}+{ROOM}")
+    assert floor == pytest.approx(ROOM_DB, abs=1.0)
 
 
 def make_video(path: Path):

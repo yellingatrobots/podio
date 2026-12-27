@@ -1,6 +1,6 @@
 # Josh — dynamic mic.
 #
-# See rigs/ian.toml for what each stage is and when to switch it on.
+# See rigs/foz.toml for what each stage is and when to switch it on.
 
 # Josh's usual camera puts the audio 4 frames ahead of the picture: the clap is
 # heard before the clapper closes. Applied when podio writes a video; positive

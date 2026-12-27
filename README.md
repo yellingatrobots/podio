@@ -19,10 +19,11 @@ EPISODE.mov (the export) ──▶ gain ──▶ bus compressor ──▶ -16 L
 ```
 
 ```sh
-podio prep ian.mp4 josh.mp4    # the two files at the same time
+podio prep foz.mp4 josh.mp4    # the two files at the same time
 podio master episode.mov       # the export of the video editor
 podio censor clip.mp4          # only the tones: no chain, no loudness change
 podio init                     # write audio.toml: all the settings as comments
+podio tune josh.wav            # set the chain of one take by ear
 podio devices                  # the microphones
 podio bumper intro.wav         # record a bumper
 podio speech intro.wav         # show where the speech starts and ends
@@ -32,6 +33,32 @@ The video editor does the synchronization and the cuts. Export a `.mov` with
 PCM audio from it. Then the AAC of the master is the only lossy encode of the
 audio. Refer to
 [ADR 0006](docs/adr/0006-podio-masters-the-nle-export.md).
+
+## Set the chain of a take
+
+`podio tune` sets the chain of one take and writes it to `audio.toml`. Use it
+for a new speaker, or for a take that does not sound correct.
+
+```sh
+podio tune alex.wav --auto          # from the measurements only
+podio tune alex.wav                 # from the measurements, then by ear
+podio tune alex.wav start muddy     # one step, for an AI agent: JSON output
+podio tune --guide                  # the instructions for the agent
+```
+
+podio measures the take: the noise floor, the level of the speech, the tone of
+the voice, the sharpness of the "s". From the measurements it makes a first
+chain. Then you tell it what you hear, for example `muddy` or `uneven`. For
+each lever, podio plays one part of the take two times, with two values of
+that lever and the same loudness. You tell it which version is better. Three
+answers at most set one lever. One more answer compares the result with the
+value before.
+
+podio writes only when you accept. It changes only the tables of that take in
+`audio.toml`, and it keeps the old file as `audio.toml.bak`. `--save-rig NAME`
+also writes the chain as a rig for the subsequent episodes. Refer to the
+[user guide](docs/guide.md), section 9, and to
+[ADR 0007](docs/adr/0007-tune-sets-one-lever-at-a-time-by-ear.md).
 
 ## Documents
 
@@ -67,7 +94,7 @@ operates the working tree. Your changes are immediately in operation:
 
 ```sh
 podio --help
-nix develop ~/tech/podio -c podio prep ian.mp4   # from a directory of an episode
+nix develop ~/tech/podio -c podio prep foz.mp4   # from a directory of an episode
 ```
 
 To add a dependency, do `uv add NAME` in the shell. uv changes `pyproject.toml`
@@ -82,7 +109,7 @@ the flake:
 
 ```sh
 nix run github:yellingatrobots/podio -- devices
-nix run /path/to/podio -- prep ian.mp4
+nix run /path/to/podio -- prep foz.mp4
 ```
 
 The two dashes divide the options of nix from the options of podio.
@@ -179,7 +206,7 @@ Subsequent detections do not use the network.
 - **The speech bounds use no model.** `speech.speech_bounds` is a pure
   function of the levels of 10 ms windows, thus one file always gives the
   same bounds. The voice between 100 Hz and 1 kHz finds the speech, because
-  a breath and a click are weak there. Refer to the guide, section 9.
+  a breath and a click are weak there. Refer to the guide, section 10.
 - **The manifest has no audio.** Detection makes an edit list. A different step
   reads that list and makes the audio.
 - **One gain change and a limiter.** podio brings each take, and the master,
@@ -193,6 +220,31 @@ Subsequent detections do not use the network.
   rig, the `audio.toml` and the word list of each file, and it makes each
   stage. An unknown key, a value that ffmpeg does not accept, or an RNNoise
   model that is not there stops the command before the first file.
+- **A rig is found by its name in an ordered list of directories.** `Rigs`
+  holds the list, and the first directory that has the rig supplies it. The
+  directory of the user is before the included rigs, thus a podcast keeps its
+  rigs in one location for all its episodes. `--rigs` gives a list of one
+  directory. The file `config.toml` in `$XDG_CONFIG_HOME/podio` names the
+  directory of the user. Refer to the guide, section 5.
+- **A session of `podio tune` is a list of events.** `session.py` holds what
+  the person hears, the levers that they select, and their answers. It
+  calculates the chain and the subsequent comparison from that list each
+  time. Thus `undo` removes the last event, and a session that stopped
+  continues from its file. The keys (`interact.py`) and the steps for an
+  agent use the same functions of `tune.py`.
+- **The levers and the words are tables.** `levers.py` has one entry for each
+  lever, with its range and the setting that it changes, and one entry for
+  each word that a person uses for a problem. The guide for the agent and the
+  help text read these tables.
+- **A comparison has one difference.** `pairs.py` puts one part of the take
+  through two chains that are different in one lever. One constant gain
+  brings each version to the same loudness, and there is no limiter. The
+  order of the two versions is random, and podio does not show it before the
+  answer.
+- **Only the lines of one take change.** `episode.py` replaces the tables of
+  one take in `audio.toml` and keeps all the other bytes. Then it reads the new
+  text. If the new text does not have the same contents as the old text for
+  all the other tables, podio writes nothing.
 - **A complete file or no file.** podio writes an output file with a temporary
   name and gives it its name only when it is complete. A failure does not
   leave a part of a file. The recording of `podio bumper` is the only
@@ -205,15 +257,15 @@ Subsequent detections do not use the network.
 
 ## Example — episode 16
 
-A fan was in operation during the recording of Ian. It was not in operation
+A fan was in operation during the recording of Foz. It was not in operation
 during the recording of Josh. The two microphones were the same class.
 
 ```
-ian    floor  -58.8 dB
+foz    floor  -58.8 dB
 josh   floor  -79.5 dB
 ```
 
-Ian used `afftdn` and `gate`. Josh used neither of them. The noise floor of Ian
+Foz used `afftdn` and `gate`. Josh used neither of them. The noise floor of Foz
 went from −58.8 dB to −93.3 dB. This episode used the earlier working level of
 −24 LUFS. Now each take goes to −16 LUFS.
 

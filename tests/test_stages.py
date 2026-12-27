@@ -1,7 +1,12 @@
+import array
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from podio import ffmpeg
 from podio.levels import Measured
 from podio.stages import build_chain, build_stage
 
@@ -12,6 +17,14 @@ JOSH = Measured(floor_db=-77.7)
 
 def filter_for(spec, measured=IAN):
     return build_stage(spec).filter(measured, MODELS)
+
+
+def on_time(fragment, late):
+    """A filter that gives its audio out late, as its stage sets it right."""
+    return (
+        f"apad=pad_len={late},{fragment}"
+        f",atrim=start_sample={late},asetpts=PTS-STARTPTS"
+    )
 
 
 def test_highpass():
@@ -29,18 +42,19 @@ def test_gate_threshold_tracks_the_take_it_is_measuring():
 
 
 def test_afftdn_defaults_its_noise_floor_to_the_measurement():
-    assert filter_for({"name": "afftdn"}) == "afftdn=nf=-51.5:nr=12:tn=1"
+    assert filter_for({"name": "afftdn"}) == on_time("afftdn=nf=-51.5:nr=12:tn=1", 1200)
 
 
 def test_afftdn_clamps_to_the_range_ffmpeg_accepts():
     silent_booth = Measured(floor_db=-85.0)
-    assert filter_for({"name": "afftdn"}, silent_booth) == "afftdn=nf=-80:nr=12:tn=1"
+    got = filter_for({"name": "afftdn"}, silent_booth)
+    assert got == on_time("afftdn=nf=-80:nr=12:tn=1", 1200)
 
 
 def test_rnnoise_resolves_the_model_against_the_models_directory(tmp_path):
     (tmp_path / "lq.rnnn").write_bytes(b"")
     got = build_stage({"name": "rnnoise", "model": "lq"}).filter(IAN, tmp_path)
-    assert got == f"arnndn=m={tmp_path / 'lq.rnnn'}"
+    assert got == on_time(f"arnndn=m={tmp_path / 'lq.rnnn'}", 480)
 
 
 def test_rnnoise_says_which_model_file_is_missing(tmp_path):
@@ -146,3 +160,43 @@ def test_a_stage_error_is_one_line_and_carries_no_link():
     assert "\n" not in message
     assert "pydantic" not in message
     assert "unknown setting thresold_db" in message and "ratio" in message
+
+
+#: The two stages that work on blocks of samples, and so can give their
+#: audio out late: afftdn, and RNNoise when its model is at hand.
+LATE = {
+    "afftdn": [{"name": "afftdn"}],
+    "rnnoise": [{"name": "rnnoise", "enabled": True}],
+}
+CLICK_AT = 30_000
+CLICK_TAKE_SAMPLES = 48_000
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH")
+@pytest.mark.parametrize("stages", LATE)
+def test_a_click_leaves_a_denoiser_at_the_sample_it_went_in(stages, tmp_path):
+    """A denoiser that gives its audio out late puts the voice behind the
+    picture, and behind the other take of the episode."""
+    models = Path(os.environ.get("RNNOISE_MODELS", ""))
+    needs_model = any(stage["name"] == "rnnoise" for stage in LATE[stages])
+    if needs_model and not (models / "lq.rnnn").is_file():
+        pytest.skip("no RNNoise model in $RNNOISE_MODELS")
+    take, rendered = tmp_path / "click.wav", tmp_path / "rendered.wav"
+    quiet = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    subprocess.run(
+        [*quiet, "-f", "lavfi", "-i",
+         f"aevalsrc='0.9*eq(n,{CLICK_AT})':s=48000:d=1", "-c:a", "pcm_s24le",
+         str(take)],
+        check=True,
+    )
+
+    chain = build_chain(LATE[stages], Measured(floor_db=-60.0), models)
+    ffmpeg.run(ffmpeg.render_command(take, chain, rendered))
+
+    samples = array.array("f", subprocess.run(
+        [*quiet, "-i", str(rendered), "-f", "f32le", "-"],
+        check=True, capture_output=True,
+    ).stdout)
+    assert len(samples) == CLICK_TAKE_SAMPLES
+    loudest = max(range(len(samples)), key=lambda at: abs(samples[at]))
+    assert loudest == CLICK_AT

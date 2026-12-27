@@ -26,6 +26,9 @@ the [README](../README.md).
 | transcript        | A JSON file with each word of a take and its times.                   |
 | bumper            | A recorded introduction, transition, or end message.                  |
 | speech bounds     | The time where the speech of a recording starts, and where it ends.   |
+| lever             | One setting that you change by ear. Each lever is in one stage.       |
+| comparison        | Two versions of one part of a take. Only one lever is different.      |
+| candidate         | The chain that `podio tune` made, before you accept it.               |
 
 ## 2. Install podio
 
@@ -68,11 +71,11 @@ podio --version
 Do these steps in the directory of the episode.
 
 1. Put one file in the directory for each speaker. Use the name of the speaker,
-   for example `ian.mp4` and `josh.mp4`. A file can be a video or a `.wav`.
+   for example `foz.mp4` and `josh.mp4`. A file can be a video or a `.wav`.
 2. Use this command:
 
    ```sh
-   podio prep ian.mp4 josh.mp4
+   podio prep foz.mp4 josh.mp4
    ```
 
 podio does these steps on each file:
@@ -100,14 +103,14 @@ Each prepped file has a comment that tells you if podio put tones on it. To
 read the comment, use this command:
 
 ```sh
-ffprobe -v error -show_entries format_tags=comment ian_prepped.mov
+ffprobe -v error -show_entries format_tags=comment foz_prepped.mov
 ```
 
 The comment has the version of podio, and then `3 span(s) bleeped` or
 `not bleeped`.
 
 Import the prepped files into the video editor. Do not change their loudness.
-When the edit is complete, master the export. Refer to section 10.
+When the edit is complete, master the export. Refer to section 11.
 
 If a `NAME.wav` is in the same directory as `NAME.mp4`, podio uses the audio of
 the `.wav` file and the picture of the `.mp4` file. podio does not synchronize
@@ -138,7 +141,7 @@ completes. To examine them, use `--keep-temp`.
 
 ## 4. The episode file
 
-podio finds the rig with the name of the file: `ian.mp4` uses the rig `ian`.
+podio finds the rig with the name of the file: `foz.mp4` uses the rig `foz`.
 If this is correct, an episode file is not necessary.
 
 To use a different rig for all the files of one command, use `--rig`:
@@ -178,14 +181,14 @@ This is an example of an `audio.toml` with changes:
 [censor]
 wordlist = "words.toml"        # for all the takes
 
-[takes.ian]
-rig = "ian_dji"                # a different rig for ian.mp4
+[takes.foz]
+rig = "foz_dji"                # a different rig for foz.mp4
 
-[takes.ian.afftdn]             # a fan was in operation in this episode
+[takes.foz.afftdn]             # a fan was in operation in this episode
 enabled = true
 
-[takes.ian.censor]
-wordlist = "ian_words.toml"    # for ian.mp4 only
+[takes.foz.censor]
+wordlist = "foz_words.toml"    # for foz.mp4 only
 ```
 
 | Key                             | Default              | Function                                 |
@@ -204,20 +207,63 @@ file, the table, and the key.
 ## 5. Make a rig for your voice
 
 A rig holds the stable setup of one speaker: the microphone, the room, and the
-usual tone. The tool includes the rigs `ian` and `josh`.
+usual tone. The tool includes the rigs `foz` and `josh` of its authors, and
+the rig `default`.
 
-1. Make a directory for your rigs.
-2. Copy an included rig into it. Use the name of the speaker, for example
-   `alex.toml`. The included rigs are in `src/podio/data/rigs/` in the source.
+The rig `default` is for no specified speaker. It has all the stages, each
+setting has the default value of its stage, and it sets no audio delay.
+`podio prep` does not use it automatically: a file with no rig of its name
+stays an error. To use it, give its name:
+
+```sh
+podio prep alex.mp4 --rig default
+```
+
+`podio tune` can make a rig from a recording of the speaker. It starts from
+the rig `default`, and you do not write a file. Refer to section 9.
+
+To make a rig manually:
+
+1. Make the directory `~/.config/podio/rigs`. This is the directory of your
+   rigs.
+2. Copy the included rig `default.toml` into it. Use the name of the speaker,
+   for example `alex.toml`. The included rigs are in `src/podio/data/rigs/` in
+   the source.
 3. Change the values. Refer to section 6 for each stage.
-4. Give the directory to podio with the `--rigs` option:
 
-   ```sh
-   podio prep alex.mp4 --rigs ./my_rigs
-   ```
+podio looks for a rig in the directory of your rigs first, and then in the
+included rigs. Thus all the episodes of your podcast use the same rigs, and a
+rig of yours replaces the included rig that has the same name.
 
-The directory must have one file for each take, or for each rig that
-`audio.toml` names.
+To keep your rigs in a different directory, write the directory in the file
+`~/.config/podio/config.toml`:
+
+```toml
+rigs = "~/podcast/rigs"
+```
+
+| Value of `rigs`      | Directory                                           |
+| -------------------- | --------------------------------------------------- |
+| starts with `/`      | That directory.                                     |
+| starts with `~`      | A directory in your home directory.                 |
+| a different value    | A directory in the directory of `config.toml`.      |
+| the key is not there | `~/.config/podio/rigs`, if that directory is there. |
+
+`rigs` is the only key of this file. podio gives an error message if the file
+has a different key, or if the directory is not there. If the environment
+variable `XDG_CONFIG_HOME` is set, podio uses the directory
+`$XDG_CONFIG_HOME/podio` and not `~/.config/podio`.
+
+To use only one directory for one command, use the `--rigs` option:
+
+```sh
+podio prep alex.mp4 --rigs ./my_rigs
+```
+
+Then podio reads the rigs of that directory only. It does not read
+`config.toml`, the directory of your rigs, or the included rigs. That
+directory must have one file for each take, or for each rig that `audio.toml`
+names.
 
 A rig can also set `audio_delay_frames` before its stages. Use it when the
 audio and the picture of the camera are not synchronized:
@@ -255,6 +301,12 @@ and does the two steps again, until the result is within 0.2 LU.
 A stage has an `enabled` key. All levels are in dB. A dB value can also be a
 measured value: `"floor+12"` is 12 dB more than the noise floor of that take.
 Only `floor` is available as a reference.
+
+To find the noise floor, podio measures the level of each 100 ms of the take.
+The noise floor is the level that 5 % of these parts are below. A part of
+100 ms goes into the short pauses of a person who speaks most of the time,
+thus the value is the level of the room and not the level of quiet speech.
+podio ignores the parts that are digital silence.
 
 ### highpass
 
@@ -423,20 +475,20 @@ To correct a manifest, do these steps:
 1. Prepare the take with `--keep-temp`:
 
    ```sh
-   podio prep ian.wav --keep-temp kept
+   podio prep foz.wav --keep-temp kept
    ```
 
-2. Change the times, or remove a span, in `kept/ian/ian_manifest.json`.
+2. Change the times, or remove a span, in `kept/foz/foz_manifest.json`.
 3. Put the tones on the cleaned take again:
 
    ```sh
-   podio debug bleep kept/ian/ian_cleaned.wav kept/ian/ian_manifest.json --out ian_prepped.wav
+   podio debug bleep kept/foz/foz_cleaned.wav kept/foz/foz_manifest.json --out foz_prepped.wav
    ```
 
 4. For a video, put the audio on the picture:
 
    ```sh
-   podio debug mux ian.mp4 ian_prepped.wav --out ian_prepped.mov
+   podio debug mux foz.mp4 foz_prepped.wav --out foz_prepped.mov
    ```
 
    `podio debug mux` does not read the rig. If the rig has an
@@ -518,15 +570,19 @@ First, examine the noise floor of each take. This command measures the takes
 and shows the chain. It writes nothing:
 
 ```sh
-podio debug clean ian.mp4 josh.mp4 --dry-run
+podio debug clean foz.mp4 josh.mp4 --dry-run
 ```
 
 A value of −75 dB or lower is a quiet room. A higher value shows that a machine
 was in operation.
 
 Make these changes in `audio.toml`, not in the rig. To hear the result without
-the transcription, use `podio debug clean ian.mp4`. It writes
-`ian_cleaned.wav`.
+the transcription, use `podio debug clean foz.mp4`. It writes
+`foz_cleaned.wav`.
+
+`podio tune` makes these changes for you. It measures the take, and you
+compare two versions by ear. Refer to section 9. The table below is for
+changes that you make manually.
 
 | Problem                                        | Change                                                                                      |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------- |
@@ -544,7 +600,234 @@ the transcription, use `podio debug clean ian.mp4`. It writes
 If a take is very different from usual, for example a different room or a
 different microphone, change `audio.toml`. Do not change the rig.
 
-## 9. Record a bumper
+## 9. Set the chain of a take with podio tune
+
+`podio tune` sets the chain of one take and writes the settings to
+`audio.toml`. Use it for a new speaker who has no rig, or for a take that
+does not sound correct. There are three procedures:
+
+| Procedure          | Command                        | Use it when                             |
+| ------------------ | ------------------------------ | --------------------------------------- |
+| Measurement only   | `podio tune FILE --auto`       | Nobody can listen.                      |
+| Measurement and ear | `podio tune FILE`             | You are at the machine with headphones. |
+| Through an agent   | `podio tune FILE STEP [VALUE]` | An AI agent does the steps for you.     |
+
+podio writes nothing to `audio.toml` until you accept the result. When it
+writes, it changes only the tables of that take. All the other lines stay the
+same, and the old file stays as `audio.toml.bak`.
+
+### What podio measures
+
+podio measures the take before it applies a stage:
+
+- the noise floor, and the level of the room in the pauses
+- the level of the speech, and the level of the quietest speech
+- the true peak
+- the tone of the voice in six frequency bands
+- the level of the sharpest "s"
+- the difference between the loud phrases and the quiet phrases
+
+It compares the tone, the "s" and that difference with two reference voices.
+The reference voices are the two authors, each on a dynamic microphone that
+is near the mouth. A different type of microphone can give different values
+and be correct. Thus the measurement is only the start, and your ear makes
+the decision.
+
+### Measurement only
+
+```sh
+podio tune alex.wav --auto
+```
+
+podio measures the take, makes a chain from the measurements, and writes it.
+It shows one line for each change, with the measurement that caused it:
+
+```
+alex   gate enabled off -> on: the softest speech (-50.1 dB) is 17.9 dB over the noise floor (-68.0 dB)
+alex   gate threshold_db floor+12 -> floor+15: 2 dB under the softest speech, in whole dB
+alex   gate range_db -40 -> -15: the room is turned down, not cut off
+```
+
+These are the rules:
+
+| Stage        | Rule                                                                                   |
+| ------------ | -------------------------------------------------------------------------------------- |
+| `highpass`   | 80 Hz. 100 Hz if the voice has too much boom.                                          |
+| `afftdn`     | On if the speech is less than 40 dB above the room. More reduction for a louder room.  |
+| `gate`       | On if the quietest speech is 12 dB or more above the noise floor. The threshold is 2 dB below the quietest speech. The gate decreases the room by 15 dB. |
+| `eq`         | A band that is more than 3 dB from the reference voices gets the opposite gain, 6 dB at most. |
+| `compressor` | The threshold is 3 dB above the level of the speech. The ratio is higher for an irregular voice. |
+| `deesser`    | More intensity for a sharper "s", less for a softer "s".                               |
+
+podio does not change `rnnoise`. If the take is clipped, podio gives a
+warning. No stage can repair a clipped take.
+
+podio does not change a stage that you set in the rig. Thus a rig that you set
+by ear stays correct for the subsequent episodes. If the take has settings of
+its own in `audio.toml`, `--auto` stops and gives an error message. To measure
+all the stages again and replace these settings, add `--force`. The old file
+stays as `audio.toml.bak`.
+
+When podio sets `afftdn` to on, it also sets `track_noise = false` and
+`noise_floor_db = "floor+10"`. With the default values of the stage, `afftdn`
+removes only a small part of the noise.
+
+### Measurement and ear
+
+```sh
+podio tune alex.wav
+```
+
+1. podio measures the take and shows the measurements.
+2. podio asks what you hear. Type one word or more from the list, with commas
+   between them. Then push Enter.
+3. If the take has no settings of its own in `audio.toml`, podio starts from
+   the chain that the measurements give. It shows each change. If the take
+   has settings, podio starts from those settings.
+4. podio shows the first lever for the words that you typed. Push Enter.
+5. podio plays one part of the take two times. The two versions are the same
+   but for one lever. They have the same loudness. podio does not tell you
+   which version has which value.
+6. Type `1` if the first version is better, or `2` if the second version is
+   better. Type `s` if you cannot hear a difference. Then push Enter.
+7. Do steps 5 and 6 again. After three comparisons at most, podio has a value
+   for the lever. Then it plays that value and the old value. If you prefer
+   the old value, the lever keeps it.
+8. podio goes to the next lever. After 12 answers, podio does not suggest a
+   lever, because the ear becomes tired.
+9. At the end, podio shows all the changes. Type `a` to accept. podio then
+   writes `audio.toml`.
+
+These are the keys. Push Enter after each key.
+
+| Key   | Function                                                       |
+| ----- | -------------------------------------------------------------- |
+| `1`   | The first version is better.                                   |
+| `2`   | The second version is better.                                  |
+| `s`   | You cannot hear a difference. podio keeps the weaker value.    |
+| `r`   | Play the two versions again.                                   |
+| `u`   | Go back one step.                                              |
+| `l`   | Go to a different lever. podio asks for its name.              |
+| `f`   | Finish. podio shows the changes and asks if you accept them.   |
+| `q`   | Stop. The work stays, and the same command continues it later. |
+| `a`   | At the end: accept the changes and write `audio.toml`.         |
+| `d`   | At the end: discard the changes.                               |
+
+These are the words for what you hear:
+
+| Word           | What you hear                                  | Levers                          |
+| -------------- | ---------------------------------------------- | ------------------------------- |
+| `muddy`        | Thick, and the words are not clear.            | `mud`, `box`                    |
+| `boxy`         | As if the speaker is in a cardboard box.       | `box`                           |
+| `nasal`        | As if the speaker speaks through the nose.     | `nasal`                         |
+| `dull`         | Far away, as if below a blanket.               | `presence`, `air`               |
+| `hissy`        | A constant hiss behind the voice.              | `denoise`, `air`                |
+| `harsh_s`      | Each "s" is sharp.                             | `deess`                         |
+| `boomy`        | Too much bass.                                 | `lowcut`, `boom`                |
+| `uneven`       | Some phrases are much louder than others.      | `compression`                   |
+| `choppy`       | Words, or the ends of words, are cut off.      | `gate_threshold`, `gate_depth`  |
+| `noisy_pauses` | You hear the room between the words.           | `gate_depth`, `gate_threshold`  |
+| `echoey`       | You hear the room around the voice.            | none: no stage removes an echo  |
+| `nothing`      | You have no word for a problem.                | those that the measurements give |
+
+These are the levers. Each lever is one setting of one stage. Most levers do
+nothing at the first value of the range: the stage, or the band of the `eq`
+stage, is then off. The levers `lowcut` and `gate_threshold` do not set
+their stage to off. The lever `air` does nothing at 0 dB.
+
+| Lever            | Setting                              | Range          | If the value is too high                   |
+| ---------------- | ------------------------------------ | -------------- | ------------------------------------------ |
+| `gate_depth`     | `gate`, `range_db`                   | 0 to −30 dB    | The room comes and goes with the voice.    |
+| `gate_threshold` | `gate`, `threshold_db`               | `floor+6` to `floor+30` | Quiet words and the ends of words are cut off. |
+| `denoise`        | `afftdn`, `reduction_db`             | 0 to 24 dB     | The voice sounds as if it is in water.     |
+| `lowcut`         | `highpass`, `f`                      | 60 to 140 Hz   | The voice is thin.                         |
+| `boom`           | `eq`, the band at 110 Hz             | 0 to −8 dB     | The voice is small.                        |
+| `mud`            | `eq`, the band at 280 Hz             | 0 to −8 dB     | The voice is hollow.                       |
+| `box`            | `eq`, the band at 560 Hz             | 0 to −8 dB     | The voice is far away.                     |
+| `nasal`          | `eq`, the band at 1200 Hz            | 0 to −8 dB     | The vowels are not clear.                  |
+| `presence`       | `eq`, the band at 3300 Hz            | 0 to +6 dB     | The voice is hard and makes the ear tired. |
+| `air`            | `eq`, the band at 11000 Hz           | −8 to +4 dB    | Up: hiss and a sharp "s". Down: a dull voice. |
+| `compression`    | `compressor`, `ratio`                | 1 to 6         | The voice is flat, and the room becomes loud between the words. |
+| `deess`          | `deesser`, `intensity`               | 0 to 1         | An "s" becomes a lisp.                     |
+
+The lever `gate_threshold` does nothing while the gate is off. Set
+`gate_depth` first.
+
+One search goes through half of the range of a lever, on each side of the
+value that the lever has. If you want a value that is farther away, set the
+same lever again.
+
+podio keeps the work in the directory `.podio/tune/NAME`, adjacent to the
+take. The file `candidate.toml` in that directory shows the lines that podio
+writes when you accept. podio removes the directory when you accept or
+discard. If you change the take, its `audio.toml` or its rig during the
+work, podio stops with a message. Then discard the work and start again.
+
+podio plays the sound with `ffplay`, which comes with ffmpeg. If you add
+`--no-play`, podio plays nothing. It writes the two versions as `first.wav`
+and `second.wav` in the directory of the work, and you can play them with a
+different program.
+
+### Through an agent
+
+An AI agent can do the same procedure for you. It sends one step with each
+command, and podio prints one JSON object for each step:
+
+```sh
+podio tune josh.wav start muddy,uneven
+podio tune josh.wav lever mud
+podio tune josh.wav play
+podio tune josh.wav answer first
+podio tune josh.wav undo
+podio tune josh.wav accept
+```
+
+| Step                           | Function                                          |
+| ------------------------------ | ------------------------------------------------- |
+| `start [WORDS]`                | Measure the take and start the work.              |
+| `status`                       | Show the condition of the work.                   |
+| `lever NAME`                   | Start to set one lever.                           |
+| `play`                         | Play the two versions.                            |
+| `answer first\|second\|same`   | Give the answer to a comparison.                  |
+| `undo`                         | Go back one step.                                 |
+| `accept`                       | Write the changes to `audio.toml`.                |
+| `discard`                      | Remove the work and write nothing.                |
+
+To give the agent its instructions, use this command and give the output to
+the agent:
+
+```sh
+podio tune --guide
+```
+
+The steps and the keys use the same work. Thus you can start with the keys
+and continue with the steps, or the opposite.
+
+### Save the result as a rig
+
+If the take is typical for the speaker, save the chain as a rig. Then the
+subsequent episodes use it:
+
+```sh
+podio tune alex.wav --auto --save-rig alex
+podio tune alex.wav --save-rig alex          # with the keys
+podio tune alex.wav accept --save-rig alex   # as a step
+```
+
+podio writes the rig `alex.toml` into the directory of your rigs. Refer to
+section 5. If you use `--rigs`, podio writes it into that directory. podio
+does not write over a rig that is there, unless you add `--force`.
+
+### After the change
+
+To hear the full take through the new chain, use this command. It writes
+`alex_cleaned.wav`:
+
+```sh
+podio debug clean alex.wav
+```
+
+## 10. Record a bumper
 
 ```sh
 podio devices                        # shows the microphones
@@ -622,7 +905,7 @@ word stays in the bounds. If a file has a constant noise and no speech,
 podio gives the full file as the speech. If a file has only a breath and no
 speech, podio gives the breath as the speech.
 
-## 10. Master the edit
+## 11. Master the edit
 
 Do these steps when the edit in the video editor is complete.
 
@@ -663,7 +946,7 @@ If the encoded file is more than 1 LU from −16 LUFS, or if a peak is above
 During the operation, podio writes two temporary audio files. For an episode
 of one hour with two channels, their total size is approximately 2.4 GB.
 
-## 11. Command reference
+## 12. Command reference
 
 | Command                 | Function                                                            |
 | ----------------------- | ------------------------------------------------------------------- |
@@ -671,6 +954,7 @@ of one hour with two channels, their total size is approximately 2.4 GB.
 | `podio master FILE`     | Masters the export of the video editor. Writes `FILE_mastered.mp4`. |
 | `podio censor FILE`     | Puts the tones on one file and does nothing more.                   |
 | `podio init [FILE...]`  | Writes an `audio.toml` with all the settings as comments.           |
+| `podio tune FILE`       | Sets the chain of one take by measurement and by ear. Writes `audio.toml`. |
 | `podio devices`         | Shows the microphones of this machine.                              |
 | `podio bumper [OUT]`    | Records a bumper.                                                   |
 | `podio speech FILE`     | Shows where the speech of one file starts and ends, as JSON.        |
@@ -688,7 +972,7 @@ of one hour with two channels, their total size is approximately 2.4 GB.
 | `-j`, `--jobs`     | all the files     | The number of files at the same time: 1 or more.            |
 | `--keep-temp`      | none              | Keep the intermediate files in this directory.              |
 | `--wordlist`       | the included list | A different word list for all the files.                    |
-| `--rigs`           | the included rigs | The directory of the rig files. Also in `debug clean`.      |
+| `--rigs`           | your rigs, then the included rigs | The only directory to read rig files from. Refer to section 5. Also in `debug clean`. |
 | `--rig`            | the name of the file | The rig for all the files. Also in `debug clean`.        |
 | `--rnnoise-models` | `$RNNOISE_MODELS` | The directory of the `.rnnn` files. Also in `debug clean`.  |
 
@@ -728,5 +1012,11 @@ is removed. Two spans that touch become one span.
 | `bumper`          | `--device`  | the system microphone | A number or a name.                        |
 | `bumper`          | `--force`   | off                   | Record over the file if it is there.       |
 | `init`            | `--force`   | off                   | Write over the `audio.toml` if it is there. |
-| `init`            | `--rigs`    | the included rigs     | The directory of the rig files.            |
+| `tune`            | `--auto`    | off                   | Set the chain from the measurements only.  |
+| `tune`            | `--no-play` | off                   | Write each comparison as files and play nothing. |
+| `tune`            | `--save-rig` | none                 | Also write the chain as a rig with this name. |
+| `tune`            | `--force`   | off                   | With `--auto`: replace the settings of the take. With `--save-rig`: write over the rig if it is there. |
+| `tune`            | `--guide`   | off                   | Show the instructions for an agent and stop. |
+| `tune`            | `--rigs`, `--rig`, `--rnnoise-models` | as for `prep` | Refer to the options of prep. |
+| `init`            | `--rigs`    | your rigs, then the included rigs | The only directory to read rig files from. |
 | all               | `--version` | —                     | Show the version and stop.                 |

@@ -44,7 +44,11 @@ _Avoid_: input, source, mic, interface, channel
 A speaker's stable recording setup — the microphone and its consistent tonal
 consequences, and the camera's audio delay. Belongs to the speaker across
 episodes, and is deliberately distinct from the conditions a take was recorded
-under.
+under. Found by its name: first among the rigs a podcast keeps for all its
+episodes, in the directory the user's `config.toml` names, then among the rigs
+podio ships. One shipped rig, `default`, belongs to no speaker: a neutral chain
+with no audio delay. Prep uses it only when asked for by name; tune sets a
+take with no rig of its name up from it, and names it for the take.
 _Avoid_: profile, preset, setup
 
 **Audio Delay**:
@@ -129,8 +133,9 @@ before the chain.
 _Avoid_: sample rate, target rate, project rate
 
 **Noise Floor**:
-The level of a take during the passages where nobody is speaking, estimated as a
-low percentile of one-second windows. Deliberately not the quietest moment in the
+The level of a take during the passages where nobody is speaking, estimated as
+the 5th percentile of 100 ms windows: short enough to fit in the pauses of a
+speaker who talks most of the time. Deliberately not the quietest moment in the
 take — an edit or a dropout is silence, not room tone.
 _Avoid_: silence, background, noise level
 
@@ -139,6 +144,69 @@ A stage parameter expressed relative to something measured (`"floor+12"`)
 rather than as a fixed number. How a chain adapts to conditions without being
 re-tuned by hand. The noise floor is the only reference there is.
 _Avoid_: dynamic, adaptive, computed
+
+**Profile**:
+What a raw take measures as, before any stage: its noise floor and its room,
+the level of its speech and of the softest of it, the tone of the voice band
+by band, how sharp its "s" is, how even it is, and where in it to listen.
+Measured from levels, by no model, so one take always has the same profile. A
+measurement of one take, where a rig is a setup kept across episodes.
+_Avoid_: analysis, stats, fingerprint, measurements
+
+**Reference Voices**:
+The two voices a profile is set against: the tone, the "s" and the evenness
+of the show's two hosts, each on a dynamic microphone held close, as the mean
+of six raw takes that sound right. A yardstick, not a target: another kind of
+microphone can measure far from them and be right, which is why an ear has
+the last word.
+_Avoid_: target curve, ideal, norm
+
+**Tune**:
+The pass that sets the chain of one take and writes it to that take's tables
+in `audio.toml`: from the profile alone (`--auto`), or from the profile and
+then by ear, one comparison at a time. Not part of prep: prep reads what tune
+wrote.
+_Avoid_: calibrate, optimize, train, auto-EQ
+
+**Lever**:
+One thing about the sound that is set by ear: one setting of one stage, or one
+band of the equalizer, with two ends, a rest where it does nothing, and a
+resolution. A stage has many settings; a lever is the one of them a person
+can judge. At its rest a lever switches its stage or its band off.
+_Avoid_: knob, parameter, control, slider
+
+**Complaint**:
+A word for what a person hears in a take (`muddy`, `uneven`, `choppy`), which
+names the levers that mend it, the first one first. `echoey` names none, since
+no stage takes an echo off; `nothing` leaves the choice to the profile.
+_Avoid_: symptom, issue, problem, tag
+
+**Excerpt**:
+Eight seconds of a take, picked from its profile for what they show: the
+room beside speech, typical speech, the loudest speech, the sharpest "s".
+Each lever is judged on one of the four.
+_Avoid_: clip, sample, snippet, preview
+
+**Comparison**:
+One excerpt through two chains that differ in one lever, as a pair of files
+matched in loudness and heard in an order that is not told before the answer.
+The answer is the first, the second, or no difference, which keeps the gentler
+of the two. Three comparisons at most set a lever, and one more sets the value
+found against the value the lever had.
+_Avoid_: A/B test, trial, round, audition
+
+**Tune Session**:
+The work of tune on one take between its start and its accept or discard: the
+list of what was heard, each lever picked and each answer, kept beside the
+take. Where it stands is worked out from that list each time, so it can be
+stopped, gone on with, and undone a step at a time, at the keys or by an agent
+that sends single steps.
+_Avoid_: run, wizard, state, job
+
+**Candidate**:
+The chain a tune session has come to so far, and the lines it would give the
+take in `audio.toml`. Not in effect: prep reads it only once it is accepted.
+_Avoid_: draft, preview, pending, proposal
 
 **Wordlist**:
 The configurable set of terms and stems to censor, with an allowlist of whole

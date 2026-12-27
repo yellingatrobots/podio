@@ -28,6 +28,7 @@ taken for speech too.
 """
 
 import math
+from collections.abc import Iterable
 from pathlib import Path
 
 from . import ffmpeg
@@ -72,24 +73,31 @@ SOFT_BELOW_DB = 30.0
 HANDLE_SECONDS = 0.10
 
 
+def mean_level(levels: Iterable[float]) -> float:
+    """The level of the mean power of `levels`, in dB: `-inf` for none, or for
+    silence in all of them."""
+    powers = [10 ** (level / 10) for level in levels]
+    mean = sum(powers) / len(powers) if powers else 0.0
+    return 10 * math.log10(mean) if mean > 0 else -math.inf
+
+
 def speech_level(levels: list[float]) -> float:
     """The level of the loud windows of a track, in dB: `-inf` when it has none."""
     loudest = max(levels, default=-math.inf)
     if loudest == -math.inf:
         return -math.inf
-    loud = [level for level in levels if level >= loudest - LOUD_SPAN_DB]
-    return 10 * math.log10(sum(10 ** (level / 10) for level in loud) / len(loud))
+    return mean_level(level for level in levels if level >= loudest - LOUD_SPAN_DB)
 
 
-def _voiced_span(voice: list[float]) -> tuple[int, int] | None:
-    """The first and the last window of voiced speech, or None for no speech.
+def voiced_windows(voice: list[float]) -> list[int]:
+    """The windows of voiced speech, in order: none for no speech.
 
     Voiced windows are grouped where the gaps between them are short. A
     group with too little voice to be a word is left out.
     """
     level = speech_level(voice)
     if level == -math.inf:
-        return None
+        return []
     groups: list[list[int]] = []
     for index, window in enumerate(voice):
         if window < level - VOICED_BELOW_DB:
@@ -99,10 +107,7 @@ def _voiced_span(voice: list[float]) -> tuple[int, int] | None:
         else:
             groups.append([index])
     enough = round(MIN_VOICED_SECONDS / WINDOW_SECONDS)
-    words = [group for group in groups if len(group) >= enough]
-    if not words:
-        return None
-    return words[0][0], words[-1][-1]
+    return [index for group in groups if len(group) >= enough for index in group]
 
 
 def _outward(levels: list[float], edge: int, step: int, least: float, gap: int) -> int:
@@ -143,8 +148,8 @@ def speech_bounds(
             f"{len(full)} windows are not the windows of a recording of "
             f"{samples} samples"
         )
-    voiced = _voiced_span(voice)
-    if voiced is None:
+    voiced = voiced_windows(voice)
+    if not voiced:
         return None
     level = speech_level(full)
     first, last = (
@@ -153,7 +158,7 @@ def speech_bounds(
             _outward(full, edge, step, level - CONSONANT_BELOW_DB, JOIN_WINDOWS),
             step, level - SOFT_BELOW_DB, 0,
         )
-        for edge, step in zip(voiced, (-1, 1), strict=True)
+        for edge, step in zip((voiced[0], voiced[-1]), (-1, 1), strict=True)
     )
     start = max(0.0, first * WINDOW_SECONDS - HANDLE_SECONDS)
     end = (last + 1) * WINDOW_SECONDS + HANDLE_SECONDS

@@ -12,14 +12,26 @@ import tempfile
 import textwrap
 from pathlib import Path
 
-from . import __version__, capture, censor, ffmpeg, master, prep, speech
+from . import __version__, capture, censor, ffmpeg, master, prep, speech, tune
 from .adjust import INSET_SECONDS
 from .bleep import TONE_HZ, render_file
 from .clean import measure_chain, process, report
-from .config import EPISODE_CONFIG, episode_template, find_takes, load_take
+from .config import (
+    EPISODE_CONFIG,
+    USER_CONFIG,
+    episode_template,
+    find_rigs,
+    find_takes,
+    load_take,
+    rigs_to_write,
+    user_config_dir,
+)
 from .deliver import unsettled
 from .detect import MIN_CONFIDENCE, Detection, transcribe_and_detect
+from .interact import interact
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
+from .levers import COMPLAINTS, LEVERS
+from .rigs import Rigs
 from .stages import check_chain
 from .transcribe import ASR_DEVICE, LANGUAGE, MODEL, WhisperXTranscriber
 from .wordlist import WordList
@@ -32,11 +44,20 @@ WORDLIST = DATA / "wordlist.toml"
 RIGS = DATA / "rigs"
 
 
+def _rigs(args) -> Rigs:
+    """Where this command looks for rigs: --rigs alone, when it is given.
+
+    Read when a command needs a rig and not before, so that a config.toml
+    with a fault in it stops only the commands that read it.
+    """
+    return find_rigs(args.rigs, RIGS, user_config_dir())
+
+
 def _cmd_prep(args) -> int:
     """Prep every file given: validated together, then run independently."""
     jobs = prep.plan(
         args.files,
-        rigs=args.rigs,
+        rigs=_rigs(args),
         rig=args.rig,
         bleep=not args.no_bleep,
         wordlist=args.wordlist,
@@ -134,7 +155,7 @@ def _cmd_init(args) -> int:
     if config.exists() and not args.force:
         report(f"error: {config} exists; --force writes over it")
         return 1
-    config.write_text(episode_template(files, args.rigs))
+    config.write_text(episode_template(files, _rigs(args)))
     print(f"wrote {config} ({', '.join(f.stem for f in files)})")
     return 0
 
@@ -212,9 +233,56 @@ def _cmd_speech(args) -> int:
     return 0
 
 
+def _cmd_tune(args) -> int:
+    """Set the chain of one take: by its measures, at the keys, or one step
+    at a time for an agent."""
+    if args.guide:
+        print(tune.guide(), end="")
+        return 0
+    if args.file is None:
+        report("error: name the take to tune: podio tune FILE")
+        return 1
+    if args.auto and args.step:
+        report(f"error: --auto asks nothing and takes no step, and got {args.step!r}")
+        return 1
+    if args.save_rig and args.step not in (None, "accept"):
+        report(f"error: --save-rig goes with accept or --auto: the step "
+               f"{args.step!r} writes no rig")
+        return 1
+    options = tune.Options(
+        rigs=_rigs(args), rig=args.rig, rnnoise_models=args.models,
+        play=not args.no_play, save_rig=args.save_rig,
+        rigs_directory=rigs_to_write(args.rigs, user_config_dir()),
+        force=args.force,
+    )
+    # Whole, so that the paths a report gives are good from any directory.
+    media = args.file.absolute()
+    if args.step:
+        print(json.dumps(tune.step(args.step, media, options, args.value), indent=2))
+        return 0
+    if not args.auto:
+        return interact(media, options, input, print)
+    reasons, warnings, done = tune.auto(media, options)
+    name = media.stem
+    for reason in reasons or ["the chain is kept as it is: no measure asks for a change"]:
+        report(f"{name:6} {reason}")
+    for warning in warnings:
+        report(f"{name:6} WARN  {warning}")
+    if done["backup"]:
+        report(f"{name:6} the file as it was: {done['backup']}")
+    if done["rig_written"]:
+        print(f"wrote {done['rig_written']}")
+    if done["wrote"]:
+        print(f"wrote {done['wrote']} ([takes.{name}])")
+    else:
+        print(f"{media.parent / EPISODE_CONFIG} says this already, and is as it was")
+    return 0
+
+
 def _cmd_clean(args) -> int:
     """Clean and level each file on its own, with no detection or bleep."""
-    takes = [load_take(Path(f), args.rigs, args.rig) for f in args.files]
+    rigs = _rigs(args)
+    takes = [load_take(Path(f), rigs, args.rig) for f in args.files]
     for take in takes:
         check_chain(take.chain, args.models)
     for take in takes:
@@ -303,6 +371,9 @@ Make podcast recordings ready for production, and master the edit.
   podio censor FILE    bleep one file as it is: no clean, no leveling
                        ──▶ FILE_censored.wav, or FILE_censored.mov for a video
   podio init [FILE...] write audio.toml: every setting, at its default
+  podio tune FILE      set the chain of one take: by its measures, by ear
+                       with pairs to compare, or through an agent
+                       ──▶ [takes.NAME] in the audio.toml beside FILE
   podio devices        list the microphones a bumper can be recorded from
   podio bumper [OUT]   record an intro or outro straight to a 48 kHz wav
   podio speech FILE    print where the speech of FILE starts and ends
@@ -370,9 +441,22 @@ def build_parser() -> argparse.ArgumentParser:
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
 
+    def listed(what: str, names) -> str:
+        """A list of names for a description, in lines as wide as the rest
+        and indented as the block they are put in."""
+        text = textwrap.fill(f"{what}: {', '.join(names)}.", width=68)
+        return text.replace("\n", "\n" + " " * 8)
+
+    def add_rigs_argument(p):
+        # No default here: one given by hand is read alone, and that has to
+        # be told apart from none given.
+        p.add_argument("--rigs", type=Path, default=None, metavar="DIR",
+                       help=f"the one directory to read rig files from "
+                            f"(default: the directory {USER_CONFIG} names, "
+                            f"then the rigs podio ships)")
+
     def add_take_arguments(p):
-        p.add_argument("--rigs", type=Path, default=RIGS,
-                       help="directory of rig files (default: the rigs podio ships)")
+        add_rigs_argument(p)
         p.add_argument("--rig", default=None, metavar="NAME",
                        help="the rig for every FILE, over audio.toml's and the "
                             "one named after the file")
@@ -409,7 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prep = command(
         "prep",
-        """
+        f"""
         make each FILE ready for the NLE.
 
           NAME.mp4 or NAME.wav
@@ -423,6 +507,10 @@ def build_parser() -> argparse.ArgumentParser:
         A NAME.wav beside NAME.mp4 is the audio; the mp4 then only gives the
         picture. The rig is --rig if given, else the one an audio.toml beside
         the file names in [takes.NAME] rig = "...", else the one named NAME.
+        A rig is looked for in the directory that rigs = "DIR" names in
+        {USER_CONFIG} in $XDG_CONFIG_HOME/podio (~/.config/podio), or in
+        rigs/ there when it names none, then among the rigs podio ships.
+        --rigs DIR is read alone.
         Every file is checked before any work starts; then they run in
         parallel, and one failing does not stop the others. Intermediates go
         to a temporary directory.
@@ -511,19 +599,85 @@ def build_parser() -> argparse.ArgumentParser:
 
         Each take gets its rig, its audio delay and every stage of the rig,
         all commented out at the value the take gets without the file. A
-        take with no rig of its name gets the rigs to choose from. Files podio
-        wrote (NAME_prepped and the like) are not takes. An existing
-        {EPISODE_CONFIG} is kept unless --force.
+        take with no rig of its name gets the rigs to choose from. The rigs
+        are found as 'podio prep' finds them. Files podio wrote (NAME_prepped
+        and the like) are not takes. An existing {EPISODE_CONFIG} is kept
+        unless --force.
         """,
     )
     p_init.add_argument("files", nargs="*", type=Path, metavar="FILE",
                         help="the takes to configure (default: every take in "
                              "this directory)")
-    p_init.add_argument("--rigs", type=Path, default=RIGS,
-                        help="directory of rig files (default: the rigs podio ships)")
+    add_rigs_argument(p_init)
     p_init.add_argument("--force", action="store_true",
                         help=f"write over an existing {EPISODE_CONFIG}")
     p_init.set_defaults(func=_cmd_init)
+
+    p_tune = command(
+        "tune",
+        f"""
+        set the chain of the take FILE, and write it to {EPISODE_CONFIG}.
+
+          FILE, e.g. NAME.wav or NAME.mp4
+            1  measure  the noise floor and the room, the level of the
+                        speech and of the softest of it, the tone of the
+                        voice, its "s", how even it is
+            2  propose  a chain from those measures, for a take that has
+                        no settings of its own yet
+            3  compare  what do you hear? Then pairs of one excerpt, the
+                        same but for one lever: which is better? Three
+                        pairs set a lever, a fourth sets it against the
+                        value it had. {tune.MOST_ANSWERS} answers at most
+            4  accept   only then is anything written
+          ──▶ [takes.NAME] in the {EPISODE_CONFIG} beside FILE: the
+              settings that differ from the rig. Every other line of the
+              file stays as it is, and the old file is {EPISODE_CONFIG}.bak
+
+        podio tune FILE            at the keys: 1, 2, s (cannot tell),
+                                   r (hear again), u (undo), l (another
+                                   lever), f (finish), q (stop, go on later)
+        podio tune FILE --auto     steps 1 and 2 only, then write: asks
+                                   nothing and plays nothing
+        podio tune FILE STEP [VALUE]
+                                   one step, and one JSON object on stdout,
+                                   for an agent: start [WORDS] | status |
+                                   lever NAME | play | answer first|second|
+                                   same | undo | accept | discard
+        podio tune --guide         how an agent uses the steps
+
+        {listed("The words for what is heard", COMPLAINTS)}
+        {listed("The levers", LEVERS)}
+
+        The measures leave a stage alone that the rig has set, and --auto
+        refuses a take that has settings of its own: --force overrides both.
+        A take with no rig of its name starts from the rig 'default'. The
+        session is kept in .podio/tune/NAME beside FILE until it is
+        accepted or discarded. A pair is played with ffplay.
+        """,
+    )
+    p_tune.add_argument("file", nargs="?", type=Path, metavar="FILE",
+                        help="the take: an .mp4 (or other video) or a .wav")
+    p_tune.add_argument("step", nargs="?", choices=list(tune.STEPS), metavar="STEP",
+                        help="one step of a session, for an agent")
+    p_tune.add_argument("value", nargs="?", metavar="VALUE",
+                        help="what the step takes: words, a lever, an answer")
+    p_tune.add_argument("--auto", action="store_true",
+                        help="set the chain from the measures and write it; "
+                             "ask nothing")
+    p_tune.add_argument("--guide", action="store_true",
+                        help="print the instructions for an agent")
+    p_tune.add_argument("--no-play", action="store_true",
+                        help="render each pair and give its paths; play nothing")
+    p_tune.add_argument("--save-rig", default=None, metavar="NAME",
+                        help="with accept or --auto: also write the chain as "
+                             "the rig NAME, in --rigs DIR or else in the "
+                             f"user's rigs directory ({USER_CONFIG})")
+    p_tune.add_argument("--force", action="store_true",
+                        help="with --auto: replace the settings the take has, "
+                             "and measure also what its rig has set; with "
+                             "--save-rig: write over a rig that is there")
+    add_take_arguments(p_tune)
+    p_tune.set_defaults(func=_cmd_tune)
 
     p_devices = command(
         "devices",
@@ -607,7 +761,7 @@ def build_parser() -> argparse.ArgumentParser:
         """
         debug: clean and level each FILE, with no detection or bleep.
 
-          1  measure  the noise floor: the 10th percentile of 1-second
+          1  measure  the noise floor: the 5th percentile of 100 ms
                       windows, so "floor+N" values in the chain can resolve
           2  chain    the rig's enabled stages, with audio.toml's overrides,
                       at 48 kHz

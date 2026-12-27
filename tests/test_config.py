@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from podio.config import load_take, merge_chain
+from podio.rigs import Rigs
 
 RIG_CHAIN = [
     {"name": "highpass", "f": 80},
@@ -63,7 +64,7 @@ def rigs_dir(tmp_path, **rigs):
     path.mkdir()
     for name, body in rigs.items():
         (path / f"{name}.toml").write_text(body)
-    return path
+    return Rigs((path,))
 
 
 def test_a_file_named_after_a_rig_needs_no_audio_toml(tmp_path):
@@ -196,6 +197,26 @@ def test_a_rig_given_by_name_that_does_not_exist_is_an_error(tmp_path):
         load_take(tmp_path / "intro.wav", rigs, rig="jsoh")
 
 
+def test_the_rig_for_a_file_with_none_is_not_for_a_file_that_has_or_names_one(
+    tmp_path,
+):
+    rigs = rigs_dir(tmp_path, ian=IAN_RIG, default='[[stage]]\nname = "highpass"\n')
+    (tmp_path / "audio.toml").write_text('[takes.intro]\nrig = "ian"\n')
+
+    assert load_take(tmp_path / "ian.wav", rigs, unnamed="default").rig == "ian"
+    assert load_take(tmp_path / "intro.wav", rigs, unnamed="default").rig == "ian"
+    assert load_take(tmp_path / "new.wav", rigs, rig="ian", unnamed="default").rig == "ian"
+
+
+def test_a_rig_named_in_audio_toml_that_is_not_there_is_still_an_error(tmp_path):
+    """A name written down that is wrong is not made good with another rig."""
+    rigs = rigs_dir(tmp_path, default=IAN_RIG)
+    (tmp_path / "audio.toml").write_text('[takes.intro]\nrig = "jsoh"\n')
+
+    with pytest.raises(ValueError, match=r"no rig 'jsoh' for intro\.wav"):
+        load_take(tmp_path / "intro.wav", rigs, unnamed="default")
+
+
 # Every setting is checked when the take is loaded, which is before any work.
 
 
@@ -245,4 +266,4 @@ def test_every_rig_podio_ships_loads():
     from podio.cli import RIGS
 
     for rig in sorted(RIGS.glob("*.toml")):
-        assert load_take(Path("x") / f"{rig.stem}.mp4", RIGS).chain
+        assert load_take(Path("x") / f"{rig.stem}.mp4", Rigs((RIGS,))).chain

@@ -24,6 +24,7 @@ from .config import Take, load_take
 from .deliver import measure
 from .detect import Detection
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
+from .rigs import Rigs
 from .stages import check_chain
 from .transcribe import WhisperXTranscriber
 from .wordlist import WordList
@@ -58,7 +59,7 @@ def output_path(media: Path) -> Path:
 def plan(
     files: list[Path],
     *,
-    rigs: Path,
+    rigs: Rigs,
     rig: str | None = None,
     bleep: bool,
     wordlist: Path | None,

@@ -25,17 +25,21 @@ WINDOW_RMS = re.compile(r"lavfi\.astats\.Overall\.RMS_level=(-?[\d.]+|-inf)")
 #: astats counts the samples of one channel, and prints the count as a float.
 WINDOW_SAMPLES = re.compile(r"lavfi\.astats\.Overall\.Number_of_samples=(\d+)")
 
-WINDOW_SECONDS = 1
 #: The rate the chain runs at, and so the rate every cleaned take is written at.
 #: 48 kHz because that is what video work expects and the only rate `rnnoise`
 #: can run at. Every take is brought to it before the chain, once.
 WORKING_RATE = 48_000
 #: WhisperX expects 16 kHz mono. Only the ASR input is downsampled.
 ASR_RATE = 16_000
+#: The windows the noise floor is taken from: 100 ms at the working rate.
+#: Short enough that a pause between two phrases holds whole windows of the
+#: room. A person who talks most of the time leaves few whole seconds of
+#: quiet, and one-second windows read their quiet speech as the room.
+FLOOR_WINDOW_SAMPLES = WORKING_RATE // 10
 #: Where in the sorted per-window levels the noise floor is taken from. Low
-#: enough to sit among the windows where nobody is talking, high enough not to
-#: land on the handful that are digitally silent.
-FLOOR_PERCENTILE = 0.10
+#: enough to sit among the windows where nobody is talking, also in a take
+#: with only short pauses; high enough not to be the quietest moment there is.
+FLOOR_PERCENTILE = 0.05
 #: Below this a window is not room tone, it is nothing. Excluded so that edits,
 #: dropouts and muted passages cannot drag the estimate down.
 SILENCE_LIMIT_DB = -100.0
@@ -64,6 +68,8 @@ SAMPLE_BYTES = 4
 #: second. Small beside a take, and large enough that the hand-over is not
 #: what the splice waits on.
 SPLICE_CHUNK_FRAMES = 65_536
+#: What plays a file to a person: it comes with ffmpeg.
+PLAYER = "ffplay"
 #: The one audio stream podio reads from a file. Every pass names it, so that
 #: the stream that is measured is the stream that is rendered: left to itself
 #: ffmpeg picks the stream with the most channels, which need not be the first.
@@ -109,8 +115,10 @@ def parse_noise_floor(output: str) -> float:
 
     A single figure over a whole take is worthless: one digitally silent moment
     drags it to -inf, and a censored or edited take is full of them. Taking a
-    low percentile of one-second windows instead describes the room during the
+    low percentile of 100 ms windows instead describes the room during the
     passages where nobody is speaking, which is what a gate needs to know.
+    Windows of a second do not: they need whole seconds of quiet, and a
+    person who talks most of the time leaves only short pauses.
     """
     levels = sorted(
         value
@@ -150,10 +158,10 @@ def _base(source: Path) -> list[str]:
 
 
 def analyse_command(source: Path) -> list[str]:
-    """Pass 1: report a level per one-second window, write no audio.
+    """Pass 1: report a level per 100 ms window, write no audio.
 
-    The take is brought to the working rate first, so a window is exactly a
-    second wide whatever rate the take arrived at — `parse_noise_floor` takes a
+    The take is brought to the working rate first, so a window is exactly
+    100 ms wide whatever rate the take arrived at — `parse_noise_floor` takes a
     percentile over the windows, and a short window would move the estimate.
     It also measures the audio the chain will actually see, which is what the
     thresholds resolved from this floor are applied to.
@@ -163,7 +171,7 @@ def analyse_command(source: Path) -> list[str]:
     """
     chain = _filters(
         f"aresample={WORKING_RATE}",
-        f"asetnsamples=n={WORKING_RATE * WINDOW_SECONDS}",
+        f"asetnsamples=n={FLOOR_WINDOW_SAMPLES}",
         "astats=metadata=1:reset=1",
         "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
     )
@@ -193,6 +201,34 @@ def speech_levels_command(source: Path, *, voice_band: bool) -> list[str]:
     return _base(source) + [*FIRST_AUDIO, "-af", chain, "-f", "null", "-"]
 
 
+def band_levels_command(source: Path, band: tuple[float, float]) -> list[str]:
+    """Report a level per 10 ms window of one band of frequencies, write no
+    audio.
+
+    The windows are those of `speech_levels_command`, so the reports of one
+    file line up window for window. The band is cut by two highpass and two
+    lowpass filters in a row, 24 dB an octave on each side, so that a quiet
+    band is not read from what a louder one beside it lets through: with one
+    of each, 9 to 16 kHz of a voice read 5 dB higher.
+
+    The filters run on float samples. A 16-bit take is filtered in 16 bits
+    otherwise, and a band under its last bit reads as silence: 9 to 16 kHz of
+    a 300 Hz tone was -inf, and is -109 dB in float.
+    """
+    low, high = band
+    chain = _filters(
+        f"aresample={WORKING_RATE}",
+        "aformat=sample_fmts=fltp",
+        f"highpass=f={low:g},highpass=f={low:g}",
+        f"lowpass=f={high:g},lowpass=f={high:g}",
+        f"asetnsamples=n={SPEECH_WINDOW_SAMPLES}:p=0",
+        "astats=metadata=1:reset=1:measure_perchannel=none"
+        ":measure_overall=RMS_level",
+        "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+    )
+    return _base(source) + [*FIRST_AUDIO, "-af", chain, "-f", "null", "-"]
+
+
 def parse_window_levels(output: str) -> list[float]:
     """The level of every window, in order, in dB: `-inf` for a silent one."""
     return [float(level) for level in WINDOW_RMS.findall(output)]
@@ -217,6 +253,46 @@ def render_command(source: Path, chain: str, destination: Path) -> list[str]:
         "-c:a",
         "pcm_f32le",
         str(destination),
+    ]
+
+
+def excerpt_command(
+    source: Path,
+    chain: str,
+    destination: Path,
+    *,
+    start: float,
+    seconds: float,
+    lead: float,
+) -> list[str]:
+    """Run the chain over one stretch of `source` into a float working file,
+    metering what is kept of it.
+
+    The stretch is read from `lead` seconds before `start`, and that lead is
+    cut off after the chain: a gate, a compressor and a denoiser have then
+    come to rest when the stretch starts, as they have in the whole take.
+    Only the stretch is decoded, so an excerpt from the end of a take of an
+    hour costs what one from its start does.
+    """
+    assert 0 <= lead <= start
+    return [
+        executable(), "-hide_banner", "-nostats", "-y",
+        "-ss", f"{start - lead:.3f}", "-t", f"{lead + seconds:.3f}",
+        "-i", str(source), *FIRST_AUDIO,
+        "-af",
+        _filters(
+            f"aresample={WORKING_RATE}", chain,
+            f"atrim=start={lead:.3f}", "asetpts=PTS-STARTPTS", "ebur128=peak=true",
+        ),
+        "-c:a", "pcm_f32le", str(destination),
+    ]
+
+
+def gain_command(source: Path, gain_db: float, destination: Path) -> list[str]:
+    """One constant gain and nothing else, written at 24-bit and metered."""
+    return _base(source) + [
+        *FIRST_AUDIO, "-af", f"volume={gain_db:.3f}dB,ebur128=peak=true",
+        "-c:a", "pcm_s24le", str(destination),
     ]
 
 
@@ -574,6 +650,44 @@ def attach(command: list[str]) -> int:
     that the microphone is live, and its stdin is what `q` stops it with.
     """
     return _start(subprocess.run, command).returncode
+
+
+def player() -> str | None:
+    """The ffplay to play a file with, or None when there is none.
+
+    The one beside the ffmpeg podio runs, so that the two are of one build;
+    else the one on PATH.
+    """
+    ffmpeg = shutil.which(executable())
+    beside = shutil.which(str(Path(ffmpeg).with_name(PLAYER))) if ffmpeg else None
+    return beside or shutil.which(PLAYER)
+
+
+def play(paths: list[Path]) -> None:
+    """Play each of `paths` to its end, one after the other, with no window.
+
+    Raises RuntimeError that names the files when there is no player: they
+    can then be played with any other.
+    """
+    found = player()
+    if found is None:
+        raise RuntimeError(
+            f"no {PLAYER} to play with, beside ffmpeg or on PATH; play these "
+            f"with any player: {', '.join(str(path) for path in paths)}"
+        )
+    for path in paths:
+        # No stdin: a player that reads the keys would take the ones meant
+        # for podio.
+        result = _start(
+            subprocess.run,
+            [found, "-nodisp", "-autoexit", "-loglevel", "error", str(path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"{PLAYER} could not play {path}: {_text(result.stderr).strip()}"
+            )
 
 
 def run_stdout(command: list[str]) -> str:

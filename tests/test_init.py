@@ -8,7 +8,11 @@ import pytest
 
 from podio.cli import RIGS, main
 from podio.config import EPISODE_CONFIG, episode_template, find_takes, load_take
+from podio.rigs import Rigs
 from podio.stages import build_stage
+
+#: The rigs podio ships and no other, whatever the user has configured.
+SHIPPED = Rigs((RIGS,))
 
 SETTING = re.compile(r"^# (?=\[|[a-z_]+ = )")
 
@@ -29,17 +33,17 @@ def touch(directory: Path, *names: str) -> list[Path]:
 
 
 def test_as_written_the_template_changes_nothing(tmp_path):
-    media = touch(tmp_path, "josh.mp4", "ian.wav")
-    assert tomllib.loads(episode_template(media, RIGS)) == {}
+    media = touch(tmp_path, "josh.mp4", "foz.wav")
+    assert tomllib.loads(episode_template(media, SHIPPED)) == {}
 
 
-@pytest.mark.parametrize("name", ["josh.mp4", "ian.wav"])
+@pytest.mark.parametrize("name", ["josh.mp4", "foz.wav"])
 def test_every_setting_uncommented_is_what_the_take_already_gets(tmp_path, name):
     (media,) = touch(tmp_path, name)
-    plain = load_take(media, RIGS)
+    plain = load_take(media, SHIPPED)
 
-    (tmp_path / EPISODE_CONFIG).write_text(uncomment(episode_template([media], RIGS)))
-    spelled_out = load_take(media, RIGS)
+    (tmp_path / EPISODE_CONFIG).write_text(uncomment(episode_template([media], SHIPPED)))
+    spelled_out = load_take(media, SHIPPED)
 
     assert built(spelled_out) == built(plain)
     assert spelled_out.audio_delay_frames == plain.audio_delay_frames
@@ -47,7 +51,7 @@ def test_every_setting_uncommented_is_what_the_take_already_gets(tmp_path, name)
 
 
 def test_settings_the_rig_leaves_to_the_stage_are_listed_too(tmp_path):
-    template = episode_template(touch(tmp_path, "josh.mp4"), RIGS)
+    template = episode_template(touch(tmp_path, "josh.mp4"), SHIPPED)
 
     assert "# audio_delay_frames = 4" in template
     assert "# [takes.josh.afftdn]" in template
@@ -55,9 +59,9 @@ def test_settings_the_rig_leaves_to_the_stage_are_listed_too(tmp_path):
 
 
 def test_a_take_with_no_rig_of_its_name_lists_the_rigs_to_choose_from(tmp_path):
-    template = episode_template(touch(tmp_path, "intro.wav"), RIGS)
+    template = episode_template(touch(tmp_path, "intro.wav"), SHIPPED)
 
-    assert re.search(r'^# rig = "" .*ian, ian_dji, josh, josh_dji', template, re.MULTILINE)
+    assert re.search(r'^# rig = "" .*default, foz, foz_dji, josh, josh_dji', template, re.MULTILINE)
     assert "[takes.intro." not in template
     assert tomllib.loads(template) == {}
 
@@ -101,7 +105,7 @@ def test_init_with_nothing_to_configure_is_an_error(tmp_path, monkeypatch):
 
 
 def test_an_empty_list_comes_with_an_example_that_is_a_valid_stage(tmp_path):
-    template = episode_template(touch(tmp_path, "josh.mp4"), RIGS)
+    template = episode_template(touch(tmp_path, "josh.mp4"), SHIPPED)
     after_eq = template.split("# [takes.josh.eq]")[1]
     example = re.search(r"^#   (bands = .*)$", after_eq, re.MULTILINE).group(1)
 

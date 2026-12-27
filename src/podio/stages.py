@@ -44,6 +44,20 @@ def _linear(db: float) -> str:
     return f"{db_to_linear(db):.5f}".rstrip("0").rstrip(".")
 
 
+def _on_time(fragment: str, late_samples: int) -> str:
+    """`fragment`, a filter that gives its audio out `late_samples` late,
+    made to give it out at the sample it went in, and as long as it went in.
+
+    The filter is fed that many samples of silence after the last, and the
+    same number are cut from the start of what it gives. Left late, the voice
+    is behind the picture and behind the other take of the episode.
+    """
+    return (
+        f"apad=pad_len={late_samples},{fragment}"
+        f",atrim=start_sample={late_samples},asetpts=PTS-STARTPTS"
+    )
+
+
 class Stage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -70,13 +84,18 @@ class Afftdn(Stage):
     noise_floor_db: DbParam = "floor"
     reduction_db: float = Field(default=12.0, ge=0.01, le=97)
     track_noise: bool = True
+    #: afftdn gives its audio out this many samples late at the working rate
+    #: of 48 kHz (25 ms: half of its window), whatever its settings. Measured
+    #: with ffmpeg 9.0.2, and held by a test against the ffmpeg at hand.
+    LATE_SAMPLES: ClassVar[int] = 1200
 
     def filter(self, measured: Measured, models_dir: Path) -> str:
         floor = resolve_db(self.noise_floor_db, measured)
         clamped = min(-20.0, max(-80.0, floor))
-        return (
+        return _on_time(
             f"afftdn=nf={_n(clamped)}:nr={_n(self.reduction_db)}"
-            f":tn={int(self.track_noise)}"
+            f":tn={int(self.track_noise)}",
+            self.LATE_SAMPLES,
         )
 
 
@@ -90,6 +109,9 @@ class RNNoise(Stage):
     name: Literal["rnnoise"] = "rnnoise"
     enabled: bool = False
     model: str = "lq"
+    #: arnndn gives its audio out one of its frames late: 10 ms at 48 kHz.
+    #: Measured and held as that of afftdn is.
+    LATE_SAMPLES: ClassVar[int] = 480
 
     def filter(self, measured: Measured, models_dir: Path) -> str:
         model = models_dir / f"{self.model}.rnnn"
@@ -98,7 +120,7 @@ class RNNoise(Stage):
                 f"no RNNoise model at {model}; set $RNNOISE_MODELS to the "
                 f"directory holding the .rnnn files, or pass --rnnoise-models"
             )
-        return f"arnndn=m={model}"
+        return _on_time(f"arnndn=m={model}", self.LATE_SAMPLES)
 
 
 class Gate(Stage):

@@ -15,6 +15,8 @@ from podio.ffmpeg import (
     parse_noise_floor,
     parse_window_levels,
     parse_window_samples,
+    play,
+    player,
     render_command,
     speech_levels_command,
     tag_command,
@@ -69,9 +71,13 @@ def windows(*levels: str) -> str:
     )
 
 
+#: Twenty windows, so that the 5th percentile is the second quietest: not the
+#: quietest, and not the third, where the 10th percentile is.
 QUIET_TO_LOUD = windows(
     "-70.0", "-69.0", "-68.0", "-60.0", "-50.0",
     "-40.0", "-30.0", "-20.0", "-15.0", "-10.0",
+    "-10.0", "-10.0", "-10.0", "-10.0", "-10.0",
+    "-10.0", "-10.0", "-10.0", "-10.0", "-10.0",
 )
 
 EBUR128_OUTPUT = """
@@ -122,13 +128,13 @@ def test_parse_loudness_complains_when_absent():
         parse_loudness("nothing useful here")
 
 
-def test_analyse_command_measures_in_one_second_windows_at_the_working_rate():
-    """Resampling first is what makes a window exactly a second wide whatever
+def test_analyse_command_measures_in_100_ms_windows_at_the_working_rate():
+    """Resampling first is what makes a window exactly 100 ms wide whatever
     rate the take arrived at — a short window shifts the noise-floor percentile."""
     cmd = analyse_command(Path("ian.wav"))
     assert cmd[-3:] == ["-f", "null", "-"]
     assert cmd[cmd.index("-af") + 1] == (
-        "aresample=48000,asetnsamples=n=48000,astats=metadata=1:reset=1,"
+        "aresample=48000,asetnsamples=n=4800,astats=metadata=1:reset=1,"
         "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-"
     )
 
@@ -359,3 +365,50 @@ def test_a_negative_delay_cuts_the_head_of_the_audio():
         Path("ep.mp4"), Path("a.wav"), Path("out.mp4"), audio_delay_s=-0.1
     )
     assert _audio_filter(cmd) == "atrim=start=0.1,asetpts=PTS-STARTPTS"
+
+
+def stand_in(directory: Path, name: str, script: str = "") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(f"#!/bin/sh\n{script}\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_with_none_beside_its_ffmpeg_the_player_is_the_ffplay_on_the_path(
+    tmp_path, monkeypatch
+):
+    baked = stand_in(tmp_path / "baked", "ffmpeg")
+    on_path = stand_in(tmp_path / "path", "ffplay")
+    monkeypatch.setenv(FFMPEG_VARIABLE, str(baked))
+    monkeypatch.setenv("PATH", str(tmp_path / "path"))
+
+    assert player() == str(on_path)
+
+
+def test_each_file_is_played_to_its_end_with_no_window(tmp_path, played):
+    play([tmp_path / "first.wav", tmp_path / "second.wav"])
+
+    assert played.read_text().splitlines() == [
+        f"-nodisp -autoexit -loglevel error {tmp_path / 'first.wav'}",
+        f"-nodisp -autoexit -loglevel error {tmp_path / 'second.wav'}",
+    ]
+
+
+def test_with_no_player_the_error_names_the_files_to_play(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv(FFMPEG_VARIABLE, raising=False)
+
+    with pytest.raises(RuntimeError, match=r"^no ffplay to play with.*: a\.wav, b\.wav$"):
+        play([Path("a.wav"), Path("b.wav")])
+
+
+def test_a_player_that_fails_is_an_error_with_what_it_said(tmp_path, monkeypatch):
+    stand_in(tmp_path, "ffplay", "echo no audio device >&2; exit 1")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv(FFMPEG_VARIABLE, raising=False)
+
+    with pytest.raises(
+        RuntimeError, match=r"^ffplay could not play a\.wav: no audio device$"
+    ):
+        play([Path("a.wav")])
