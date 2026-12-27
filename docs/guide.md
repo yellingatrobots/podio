@@ -25,6 +25,7 @@ the [README](../README.md).
 | manifest          | A JSON file with all the spans of one take.                           |
 | transcript        | A JSON file with each word of a take and its times.                   |
 | bumper            | A recorded introduction, transition, or end message.                  |
+| speech bounds     | The time where the speech of a recording starts, and where it ends.   |
 
 ## 2. Install podio
 
@@ -575,6 +576,52 @@ podio bumper --device "RØDE PodMic USB"
 the `--force` option. If ffmpeg stops with an error,
 podio gives an error message and the file is not a complete recording.
 
+### Find the speech in a bumper
+
+A recording has room before the first word and after the last word: a
+breath, the click of a key. `podio speech` finds where the speech starts and
+where it ends.
+
+```sh
+podio speech intro.wav
+```
+
+```json
+{
+  "version": 1,
+  "file": "intro.wav",
+  "speech": {
+    "start": 0.69,
+    "end": 7.57
+  }
+}
+```
+
+The times are in seconds from the start of the file. The end time is never
+after the end of the file. If podio finds no speech, `"speech"` is `null`.
+podio does not write a file and does not change the recording. Use the times
+as the In point and the Out point in the video editor.
+
+podio uses no model for this function. The same file always gives the same
+times. podio measures the level of each 10 ms of the file, and then does
+these steps:
+
+1. It finds the voice. Between 100 Hz and 1 kHz a voice is strong, and a
+   breath and a click are weak. The first and the last sound that is strong
+   there, for 50 ms or more, are the limits of the voice.
+2. It adds the consonants. An "s" before the first vowel and a "t" after
+   the last vowel are weak between 100 Hz and 1 kHz. But they are as loud as
+   speech in the full band, and they are not more than 120 ms from the
+   voice. A breath is not as loud as that.
+3. It follows the sound while the sound continues without an interruption.
+   This keeps the end of the last sound, and a soft consonant such as an "f".
+4. It adds a handle of 100 ms before the start and after the end.
+
+The function is for one line from one speaker. A breath that touches a
+word stays in the bounds. If a file has a constant noise and no speech,
+podio gives the full file as the speech. If a file has only a breath and no
+speech, podio gives the breath as the speech.
+
 ## 10. Master the edit
 
 Do these steps when the edit in the video editor is complete.
@@ -626,6 +673,7 @@ of one hour with two channels, their total size is approximately 2.4 GB.
 | `podio init [FILE...]`  | Writes an `audio.toml` with all the settings as comments.           |
 | `podio devices`         | Shows the microphones of this machine.                              |
 | `podio bumper [OUT]`    | Records a bumper.                                                   |
+| `podio speech FILE`     | Shows where the speech of one file starts and ends, as JSON.        |
 | `podio debug clean`     | Applies the chain and the loudness only. Writes `NAME_cleaned.wav`. |
 | `podio debug detect`    | Makes a manifest and a transcript from one file.                    |
 | `podio debug bleep`     | Puts the tones on one file from one manifest.                       |

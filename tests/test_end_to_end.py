@@ -1,5 +1,6 @@
 """The debug steps, run against the real ffmpeg."""
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -322,3 +323,84 @@ def test_debug_detect_writes_both_files_or_neither(tmp_path, monkeypatch):
     assert main(["debug", "detect", str(tmp_path / "alex.wav"),
                  "--out", str(tmp_path / "alex_manifest.json")]) == 1
     assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav"]
+
+
+def make_line(path: Path):
+    """Three seconds of quiet room, a second of a low tone in the middle of
+    it, and a click as loud as the tone half a second after that."""
+    room = "anoisesrc=d=3:c=pink:a=0.0005:s=1:sample_rate=48000"
+    tone = "sine=f=300:d=1:sample_rate=48000,volume=-20dB,adelay=1000"
+    click = "sine=f=6000:d=0.01:sample_rate=48000,volume=-20dB,adelay=2500"
+    inputs = [room, tone, click]
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            *(arg for source in inputs for arg in ("-f", "lavfi", "-i", source)),
+            "-filter_complex", f"amix=inputs={len(inputs)}:normalize=0:duration=first",
+            "-ac", "1", "-c:a", "pcm_s16le", str(path),
+        ],
+        check=True,
+    )
+
+
+def speech_of(path: Path, capsys) -> dict:
+    assert main(["speech", str(path)]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_speech_prints_the_bounds_of_the_voice_and_leaves_the_click_out(
+    tmp_path, capsys
+):
+    make_line(tmp_path / "intro.wav")
+
+    found = speech_of(tmp_path / "intro.wav", capsys)
+
+    assert found["version"] == 1
+    assert found["file"] == str(tmp_path / "intro.wav")
+    # The tone is from 1.0 s to 2.0 s; the handle is 0.1 s.
+    assert found["speech"]["start"] == pytest.approx(0.9, abs=0.02)
+    assert found["speech"]["end"] == pytest.approx(2.1, abs=0.02)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["intro.wav"]
+
+
+def test_speech_gives_the_same_answer_every_time(tmp_path, capsys):
+    make_line(tmp_path / "intro.wav")
+
+    assert speech_of(tmp_path / "intro.wav", capsys) == speech_of(
+        tmp_path / "intro.wav", capsys
+    )
+
+
+def test_speech_says_null_for_a_recording_of_silence(tmp_path, capsys):
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "anullsrc=r=48000:cl=mono", "-t", "1", "-c:a", "pcm_s16le",
+         str(tmp_path / "nothing.wav")],
+        check=True,
+    )
+
+    assert speech_of(tmp_path / "nothing.wav", capsys)["speech"] is None
+
+
+@pytest.mark.parametrize("rate, channels", [(48000, 1), (44100, 2)])
+def test_the_end_of_the_speech_is_not_past_the_end_of_the_file(
+    tmp_path, capsys, rate, channels
+):
+    """A tone to the last sample of a file that ends inside a 10 ms window."""
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", f"sine=f=300:sample_rate={rate}", "-t", "1.005",
+         "-ac", str(channels), "-c:a", "pcm_s16le", str(tmp_path / "cut.wav")],
+        check=True,
+    )
+
+    assert speech_of(tmp_path / "cut.wav", capsys)["speech"] == {
+        "start": 0.0, "end": 1.005,
+    }
+
+
+def test_speech_of_a_file_that_is_not_there_is_an_error(tmp_path, capsys):
+    assert main(["speech", str(tmp_path / "gone.wav")]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "no file at" in captured.err

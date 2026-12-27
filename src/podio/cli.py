@@ -12,7 +12,7 @@ import tempfile
 import textwrap
 from pathlib import Path
 
-from . import __version__, capture, censor, ffmpeg, master, prep
+from . import __version__, capture, censor, ffmpeg, master, prep, speech
 from .adjust import INSET_SECONDS
 from .bleep import TONE_HZ, render_file
 from .clean import measure_chain, process, report
@@ -197,6 +197,21 @@ def _cmd_bumper(args) -> int:
     return 0
 
 
+def _cmd_speech(args) -> int:
+    """Print where the speech of one file starts and ends, as JSON.
+
+    Finding none is an answer, not an error: it is `"speech": null`.
+    """
+    source = args.file
+    if not source.is_file():
+        report(f"error: no file at {source}")
+        return 1
+    bounds = speech.find(source)
+    found = None if bounds is None else {"start": bounds[0], "end": bounds[1]}
+    print(json.dumps({"version": 1, "file": str(source), "speech": found}, indent=2))
+    return 0
+
+
 def _cmd_clean(args) -> int:
     """Clean and level each file on its own, with no detection or bleep."""
     takes = [load_take(Path(f), args.rigs, args.rig) for f in args.files]
@@ -290,6 +305,7 @@ Make podcast recordings ready for production, and master the edit.
   podio init [FILE...] write audio.toml: every setting, at its default
   podio devices        list the microphones a bumper can be recorded from
   podio bumper [OUT]   record an intro or outro straight to a 48 kHz wav
+  podio speech FILE    print where the speech of FILE starts and ends
 
   podio debug STEP     run one step of prep on its own:
     podio debug clean      the chain and -16 LUFS, no bleep
@@ -549,6 +565,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="record over an existing file"
     )
     p_bumper.set_defaults(func=_cmd_bumper)
+
+    p_speech = command(
+        "speech",
+        f"""
+        print where the speech of FILE starts and ends.
+
+          FILE, e.g. a bumper as it was recorded, or prepped
+            1  measure  the level of every 10 ms, over the whole band and
+                        between {ffmpeg.VOICE_BAND_HZ[0]} Hz and {ffmpeg.VOICE_BAND_HZ[1]} Hz
+            2  voice    the first and the last voiced sound: loud between
+                        those two frequencies, where a breath and a click
+                        are not
+            3  edges    a consonant next to the voice, and the fall of the
+                        last sound, are inside; a breath is outside
+            4  handle   {speech.HANDLE_SECONDS * 1000:g} ms more on each side
+          ──▶ JSON on stdout: {{"version": 1, "file": FILE,
+              "speech": {{"start": S, "end": S}}}}, in seconds from the
+              start of FILE; "speech": null when there is none
+
+        Writes no file and changes none. No model: the same file gives the
+        same answer. Made for one line by one speaker. A file with no
+        speech but a steady noise is taken for speech from end to end.
+        A file with no speech but a breath has the breath taken for speech.
+        """,
+    )
+    p_speech.add_argument("file", type=Path, metavar="FILE",
+                          help="any file ffmpeg can decode")
+    p_speech.set_defaults(func=_cmd_speech)
 
     p_debug = command("debug", DEBUG_OVERVIEW)
     # STEP is suppressed from argparse's list, so it is named here instead.

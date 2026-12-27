@@ -25,6 +25,14 @@ the working rate; prepping it without the bleep brings it to delivery loudness
 beside the takes.
 _Avoid_: sting, ident, jingle, clip, intro
 
+**Speech Bounds**:
+Where the speech of a recording starts and where it ends, in seconds, with a
+handle on each side so that no word is clipped. A breath or a click before the
+first word or after the last is outside them; the first and the last consonant
+are inside. Measured from levels, by no model, so one file always has the same
+bounds. A recording can have none.
+_Avoid_: trim points, VAD, silence detection, in and out
+
 **Capture Device**:
 A microphone, as ffmpeg addresses it — through OpenAL on every platform,
 because it is the one capture path that does not drop buffers; on Linux, through

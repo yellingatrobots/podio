@@ -22,6 +22,8 @@ from .levels import LIMITER_CEILING_DB, db_to_linear
 FFMPEG_VARIABLE = "PODIO_FFMPEG"
 
 WINDOW_RMS = re.compile(r"lavfi\.astats\.Overall\.RMS_level=(-?[\d.]+|-inf)")
+#: astats counts the samples of one channel, and prints the count as a float.
+WINDOW_SAMPLES = re.compile(r"lavfi\.astats\.Overall\.Number_of_samples=(\d+)")
 
 WINDOW_SECONDS = 1
 #: The rate the chain runs at, and so the rate every cleaned take is written at.
@@ -37,6 +39,10 @@ FLOOR_PERCENTILE = 0.10
 #: Below this a window is not room tone, it is nothing. Excluded so that edits,
 #: dropouts and muted passages cannot drag the estimate down.
 SILENCE_LIMIT_DB = -100.0
+#: The windows speech is looked for in: 10 ms at the working rate.
+SPEECH_WINDOW_SAMPLES = WORKING_RATE // 100
+#: Where a voice is at its strongest, and a breath and a click are not.
+VOICE_BAND_HZ = (100, 1000)
 INTEGRATED = re.compile(r"^\s+I:\s*(-?[\d.]+) LUFS", re.MULTILINE)
 TRUE_PEAK = re.compile(r"^\s+Peak:\s*(-?[\d.]+) dBFS", re.MULTILINE)
 #: "Stream #0:0...: Video: h264 ..., 29.97 fps, 29.97 tbr, ..."
@@ -162,6 +168,39 @@ def analyse_command(source: Path) -> list[str]:
         "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
     )
     return _base(source) + [*FIRST_AUDIO, "-af", chain, "-f", "null", "-"]
+
+
+def speech_levels_command(source: Path, *, voice_band: bool) -> list[str]:
+    """Report a level per 10 ms window, write no audio.
+
+    Over the whole band, or with `voice_band` between the two frequencies of
+    VOICE_BAND_HZ. At the working rate, so that a window is as long whatever
+    rate the file has, and the two reports of one file have the same windows.
+
+    The last window is not padded to a whole one. It holds the samples the
+    file has left, so its level is the level of sound that is there, and the
+    sample counts of the windows add up to the length of the file.
+    """
+    low, high = VOICE_BAND_HZ
+    chain = _filters(
+        f"aresample={WORKING_RATE}",
+        f"highpass=f={low},lowpass=f={high}" if voice_band else "",
+        f"asetnsamples=n={SPEECH_WINDOW_SAMPLES}:p=0",
+        "astats=metadata=1:reset=1:measure_perchannel=none"
+        ":measure_overall=RMS_level+Number_of_samples",
+        "ametadata=print:file=-",
+    )
+    return _base(source) + [*FIRST_AUDIO, "-af", chain, "-f", "null", "-"]
+
+
+def parse_window_levels(output: str) -> list[float]:
+    """The level of every window, in order, in dB: `-inf` for a silent one."""
+    return [float(level) for level in WINDOW_RMS.findall(output)]
+
+
+def parse_window_samples(output: str) -> int:
+    """The samples of all the windows together: the length of what was read."""
+    return sum(int(samples) for samples in WINDOW_SAMPLES.findall(output))
 
 
 def render_command(source: Path, chain: str, destination: Path) -> list[str]:

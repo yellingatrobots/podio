@@ -25,6 +25,7 @@ podio censor clip.mp4          # only the tones: no chain, no loudness change
 podio init                     # write audio.toml: all the settings as comments
 podio devices                  # the microphones
 podio bumper intro.wav         # record a bumper
+podio speech intro.wav         # show where the speech starts and ends
 ```
 
 The video editor does the synchronization and the cuts. Export a `.mov` with
@@ -175,6 +176,10 @@ Subsequent detections do not use the network.
   goes only on the letters of the stem: "shitbird" becomes a tone and then
   "bird". WhisperX gives the time of each letter. If a word has no letter
   times, the tone goes on the full word.
+- **The speech bounds use no model.** `speech.speech_bounds` is a pure
+  function of the levels of 10 ms windows, thus one file always gives the
+  same bounds. The voice between 100 Hz and 1 kHz finds the speech, because
+  a breath and a click are weak there. Refer to the guide, section 9.
 - **The manifest has no audio.** Detection makes an edit list. A different step
   reads that list and makes the audio.
 - **One gain change and a limiter.** podio brings each take, and the master,

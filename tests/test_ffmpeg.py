@@ -13,7 +13,10 @@ from podio.ffmpeg import (
     parse_has_picture,
     parse_loudness,
     parse_noise_floor,
+    parse_window_levels,
+    parse_window_samples,
     render_command,
+    speech_levels_command,
     tag_command,
     whole,
 )
@@ -128,6 +131,48 @@ def test_analyse_command_measures_in_one_second_windows_at_the_working_rate():
         "aresample=48000,asetnsamples=n=48000,astats=metadata=1:reset=1,"
         "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-"
     )
+
+
+def test_speech_levels_are_measured_in_10_ms_windows_at_the_working_rate():
+    cmd = speech_levels_command(Path("intro.wav"), voice_band=False)
+    assert cmd[-3:] == ["-f", "null", "-"]
+    assert cmd[cmd.index("-map") + 1] == "0:a:0"
+    assert cmd[cmd.index("-af") + 1] == (
+        "aresample=48000,asetnsamples=n=480:p=0,"
+        "astats=metadata=1:reset=1:measure_perchannel=none"
+        ":measure_overall=RMS_level+Number_of_samples,"
+        "ametadata=print:file=-"
+    )
+
+
+def test_the_voice_band_is_cut_out_before_the_windows_are_measured():
+    """After the resample, so both reports of a file have the same windows."""
+    cmd = speech_levels_command(Path("intro.wav"), voice_band=True)
+    assert cmd[cmd.index("-af") + 1].startswith(
+        "aresample=48000,highpass=f=100,lowpass=f=1000,asetnsamples=n=480:p=0,"
+    )
+
+
+def test_window_levels_are_read_in_order_with_silence_as_minus_infinity():
+    assert parse_window_levels(windows("-20.5", "-inf", "-61.0")) == [
+        -20.5, float("-inf"), -61.0,
+    ]
+
+
+def test_the_samples_of_the_windows_add_up_to_the_length_that_was_read():
+    """As ffmpeg 9 prints two windows, the last of them a short one."""
+    output = (
+        "frame:99   pts:47520   pts_time:0.99\n"
+        "lavfi.astats.Overall.RMS_level=-21.073744\n"
+        "lavfi.astats.Overall.Number_of_samples=480.000000\n"
+        "frame:100  pts:48000   pts_time:1\n"
+        "lavfi.astats.Overall.RMS_level=-inf\n"
+        "lavfi.astats.Overall.Number_of_samples=240.000000\n"
+    )
+
+    assert parse_window_samples(output) == 720
+    assert parse_window_levels(output) == [-21.073744, float("-inf")]
+    assert parse_window_samples("") == 0
 
 
 def test_analysis_decodes_the_first_audio_stream_and_never_the_picture():

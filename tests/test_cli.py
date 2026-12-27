@@ -25,7 +25,8 @@ def help_text(capsys):
 
 def test_the_overview_lists_the_primary_commands_and_points_at_debug(help_text):
     overview = help_text()
-    for command in ("prep", "master", "censor", "devices", "bumper", "debug"):
+    for command in ("prep", "master", "censor", "devices", "bumper", "speech",
+                    "debug"):
         assert f"podio {command}" in overview
     for step in ("clean", "detect", "bleep", "mux", "normalize"):
         assert f"podio {step}" not in overview
@@ -42,6 +43,13 @@ def test_censor_takes_one_file_and_the_detection_options():
     assert args.out is None
     assert args.model == transcribe.MODEL
     assert args.inset == adjust.INSET_SECONDS
+
+
+def test_speech_takes_one_file_and_no_options():
+    args = build_parser().parse_args(["speech", "intro.wav"])
+    assert str(args.file) == "intro.wav"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["speech", "intro.wav", "outro.wav"])
 
 
 @pytest.mark.parametrize("old", ["run", "finish", "clean", "detect",
