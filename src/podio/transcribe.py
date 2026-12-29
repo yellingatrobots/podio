@@ -24,6 +24,14 @@ from .manifest import Char, Word
 MODEL = "base.en"
 ASR_DEVICE = "cpu"
 LANGUAGE = "en"
+#: The threads that transcription uses, for all the files at the same time.
+#: More than the fast cores of the machine makes it slower: each step waits
+#: for its last thread. Two files with 8 threads each on 8 fast cores took
+#: more than two times as long as with 4 each.
+THREADS = min(8, os.cpu_count() or 1)
+#: The stretches of speech that Whisper hears at the same time. The words and
+#: their times are the same as with one at a time.
+BATCH_SIZE = 16
 
 
 @contextmanager
@@ -118,7 +126,7 @@ class WhisperXTranscriber:
         device: str = ASR_DEVICE,
         compute_type: str = "int8",
         language: str = LANGUAGE,
-        threads: int = 8,
+        threads: int = THREADS,
     ):
         self.model_size = model_size
         self.device = device
@@ -128,7 +136,12 @@ class WhisperXTranscriber:
 
     def transcribe(self, audio_path: str) -> list[Word]:
         with _without_torchcodec_warning():
-            import whisperx  # lazy: keeps torch out of the pure path
+            import torch  # lazy: keeps torch out of the pure path
+            import whisperx
+
+            # Whisper takes its number of threads as an argument. The voice
+            # detection and the alignment are torch, which uses every core.
+            torch.set_num_threads(self.threads)
 
             # WhisperX operates on a loaded waveform, not a path. load_audio
             # shells out to ffmpeg for mono 16 kHz PCM, which is the decode this
@@ -144,7 +157,7 @@ class WhisperXTranscriber:
                 threads=self.threads,
             )
             with _heartbeat("transcribing (VAD + ASR)"):
-                result = model.transcribe(audio)
+                result = model.transcribe(audio, batch_size=BATCH_SIZE)
 
             align_model, meta = whisperx.load_align_model(
                 language_code=self.language, device=self.device

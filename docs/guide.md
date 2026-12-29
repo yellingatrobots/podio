@@ -969,7 +969,7 @@ of one hour with two channels, their total size is approximately 2.4 GB.
 | Option             | Default           | Function                                                    |
 | ------------------ | ----------------- | ----------------------------------------------------------- |
 | `--no-bleep`       | off               | Do not transcribe and do not put tones on the audio.        |
-| `-j`, `--jobs`     | all the files     | The number of files at the same time: 1 or more.            |
+| `-j`, `--jobs`     | all the files     | The number of files at the same time: 1 or more. They divide the processor. |
 | `--keep-temp`      | none              | Keep the intermediate files in this directory.              |
 | `--wordlist`       | the included list | A different word list for all the files.                    |
 | `--rigs`           | your rigs, then the included rigs | The only directory to read rig files from. Refer to section 5. Also in `debug clean`. |

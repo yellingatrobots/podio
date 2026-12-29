@@ -9,6 +9,8 @@ import pytest
 from podio import ffmpeg
 from podio.cli import main
 from podio.manifest import Word
+from podio.prep import threads_each
+from podio.transcribe import THREADS
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
@@ -380,6 +382,13 @@ def test_a_file_that_fails_leaves_the_earlier_output_and_says_it_is_earlier(
     assert "josh_prepped.wav is left from an earlier run" in capsys.readouterr().err
 
 
+def test_files_at_the_same_time_divide_the_threads_and_one_file_has_them_all():
+    assert threads_each(1) == THREADS
+    for files in range(1, 40):
+        assert threads_each(files) >= 1
+        assert files * threads_each(files) <= max(THREADS, files)
+
+
 def test_the_detection_options_reach_the_transcriber_and_the_spans(
     episode, monkeypatch, capsys
 ):
@@ -398,5 +407,6 @@ def test_the_detection_options_reach_the_transcriber_and_the_spans(
 
     assert prep(episode, str(episode / "ian.wav"), "--asr-device", "cuda",
                 "--language", "nl", "--min-confidence", "0.5") == 0
-    assert heard == {"model_size": "base.en", "device": "cuda", "language": "nl"}
+    assert heard == {"model_size": "base.en", "device": "cuda", "language": "nl",
+                     "threads": THREADS}
     assert "detected 0 span(s)" in capsys.readouterr().err

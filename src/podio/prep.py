@@ -26,7 +26,7 @@ from .detect import Detection
 from .levels import TARGET_LUFS, TRUE_PEAK_LIMIT_DB, meets_delivery
 from .rigs import Rigs
 from .stages import check_chain
-from .transcribe import WhisperXTranscriber
+from .transcribe import THREADS, WhisperXTranscriber
 from .wordlist import WordList
 
 OUTPUT_SUFFIX = "_prepped"
@@ -140,8 +140,9 @@ def _workdir(keep: Path | None) -> Iterator[Path]:
         yield Path(tmp)
 
 
-def prep_one(job: Job) -> Path:
-    """Prep one file and return what was written."""
+def prep_one(job: Job, threads: int = THREADS) -> Path:
+    """Prep one file and return what was written. `threads` is for the
+    transcription."""
     name = job.take.name
     with _workdir(job.keep) as work:
         result = process(
@@ -156,7 +157,7 @@ def prep_one(job: Job) -> Path:
             detection = job.detection
             transcriber = WhisperXTranscriber(
                 model_size=detection.model, device=detection.asr_device,
-                language=detection.language,
+                language=detection.language, threads=threads,
             )
             manifest, spans = censor.detect_into(
                 audio, work, name, WordList.from_file(job.wordlist), transcriber,
@@ -200,11 +201,17 @@ def prep_one(job: Job) -> Path:
     return job.output
 
 
+def threads_each(files: int) -> int:
+    """The transcription threads of one file when `files` run at the same time."""
+    return max(1, THREADS // files)
+
+
 def run(jobs: list[Job], parallel: int) -> int:
     """Prep every job; return how many failed.
 
     One at a time runs in this process. More each get their own: WhisperX and
-    ffmpeg hold the GIL or a subprocess, so threads would gain nothing.
+    ffmpeg hold the GIL or a subprocess, so threads would gain nothing. The
+    files that run at the same time divide the threads of the transcription.
     """
     assert parallel >= 1
     failed = 0
@@ -213,9 +220,11 @@ def run(jobs: list[Job], parallel: int) -> int:
             failed += _report_failure(job, lambda job=job: prep_one(job))
         return failed
 
+    parallel = min(parallel, len(jobs))
+    threads = threads_each(parallel)
     context = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(max_workers=parallel, mp_context=context) as pool:
-        futures = [(job, pool.submit(prep_one, job)) for job in jobs]
+        futures = [(job, pool.submit(prep_one, job, threads)) for job in jobs]
         for job, future in futures:
             failed += _report_failure(job, future.result)
     return failed
