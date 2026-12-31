@@ -1,0 +1,91 @@
+namespace podio.levers
+
+test "a band keeps its hand-set width and at rest the last one turns the EQ off" {
+    let chain = podio.config.specs(podio.config.parse("test",
+        "stage=[{name='eq',bands=[{f=280,width=1.5,gain_db=3}]}]")?, "test")?
+    let control = lever("mud")?
+    assert control.read(chain, floor_db: -65.0)? == 0.0
+    let enabled = control.write(chain, -4.5)?
+    assert control.read(enabled, floor_db: -65.0)? == -4.5
+    assert podio.stages.num(podio.autotune.bands(enabled[0])[0], "width") == 1.5
+    let off = control.write(enabled, 0.0)?
+    assert !podio.stages.flag(off[0], "enabled") && podio.autotune.bands(off[0]).is_empty()
+}
+
+test "keep unrelated bands in order and remove just the one brought to rest" {
+    let chain = podio.config.specs(podio.config.parse("test", "stage=[{name='eq'}]")?, "test")?
+    let mud = lever("mud")?
+    let box = lever("box")?
+    let both = box.write(mud.write(chain, -3.0)?, -2.0)?
+    let bands = podio.autotune.bands(both[0])
+    assert bands.len() == 2 && podio.episode.same(bands[0].value(), podio.autotune.band(280.0, 1.0, -3.0))
+    assert podio.episode.same(bands[1].value(), podio.autotune.band(560.0, 1.0, -2.0))
+    let one = mud.write(both, 0.0)?
+    assert podio.stages.flag(one[0], "enabled") && podio.autotune.bands(one[0]).len() == 1
+    assert podio.episode.same(podio.autotune.bands(one[0])[0].value(), bands[1].value())
+    let none = box.write(one, 0.0)?
+    assert !podio.stages.flag(none[0], "enabled") && podio.autotune.bands(none[0]).is_empty()
+    let own = both.clone()
+    own[0].fields.insert("bands", .Array([podio.autotune.band(280.0, 2.5, -1.0), podio.autotune.band(500.0, 0.7, 2.0)]))
+    let written = podio.autotune.bands(mud.write(own, -4.0)?[0])
+    assert written.len() == 2 && podio.episode.same(written[0].value(), podio.autotune.band(500.0, 0.7, 2.0))
+    assert podio.episode.same(written[1].value(), podio.autotune.band(280.0, 2.5, -4.0))
+}
+
+test "denoising and the gate respect hand settings and the measured floor" {
+    let data = podio.config.parse("test",
+        "stage=[{name='afftdn',enabled=false},{name='gate',enabled=false,range_db=-40}]")?
+    let chain = podio.config.specs(data, "test")?
+    let denoise = lever("denoise")?
+    let depth = lever("gate_depth")?
+    let threshold = lever("gate_threshold")?
+    assert denoise.read(chain, floor_db: -64.0)? == 0.0 && depth.read(chain, floor_db: -64.0)? == 0.0
+    assert threshold.read(chain, floor_db: -64.0)? == 12.0
+    let enabled = denoise.write(chain, 12.0)?
+    assert podio.stages.flag(enabled[0], "enabled") && podio.stages.num(enabled[0], "reduction_db") == 12.0
+    assert !podio.stages.flag(enabled[0], "track_noise") &&
+        enabled[0].value().get_str("noise_floor_db") == .Some("floor+10")
+    enabled[0].fields.insert("noise_floor_db", .Float(-55.0))
+    enabled[0].fields.insert("track_noise", .Bool(true))
+    enabled[1].fields.insert("threshold_db", .Float(-50.0))
+    let changed = denoise.write(enabled, 18.0)?
+    assert podio.stages.num(changed[0], "reduction_db") == 18.0 && podio.stages.num(changed[0],
+        "noise_floor_db") == -55.0
+    assert podio.stages.flag(changed[0], "track_noise")
+    assert threshold.read(changed, floor_db: -64.0)? == 14.0
+    assert threshold.write(chain, 16.5)?[1].value().get_str("threshold_db") == .Some("floor+16.5")
+    assert threshold.gentler(24.0, 12.0) == 12.0 && lever("mud")?.gentler(-2.0, -6.0) == -2.0
+    let air = lever("air")?
+    assert air.gentler(-5.0, 1.0) == 1.0 && air.gentler(-1.0, 3.0) == -1.0
+    assert unusable(lever("deess")?, chain)? == .Some("the chain has no deesser stage")
+}
+
+test "suggest each useful lever once, in complaint order or by the three largest correctable differences" {
+    let profile = podio.profile.reference_take()
+    let source = "stage=[{name='gate',enabled=false},{name='eq'},{name='deesser'},{name='compressor'}]"
+    let chain = podio.config.specs(podio.config.parse("test", source)?, "test")?
+    assert suggest(["muddy", "boxy", "dull"], profile, chain)?.0 == ["mud", "box", "presence", "air"]
+    let (names, notes) = suggest(["choppy"], profile, chain)?
+    assert names == ["gate_depth"]
+    assert notes == ["gate_threshold: the gate is off, and gate_threshold does not switch it on: set gate_depth first"]
+    let (none, why) = suggest(["nothing"], profile, chain)?
+    assert none.is_empty() &&
+        why == ["nothing: no measure of the take is off the reference voices in a way a lever mends"]
+    profile.tone.insert("mud", podio.profile.reference("mud") - 6.0)
+    assert suggest(["nothing"], profile, chain)?.0.is_empty()
+    profile.ess_db += 6.0
+    profile.spread_db = .Some(9.4)
+    profile.tone.insert("mud", podio.profile.reference("mud") + 2.0)
+    profile.tone.insert("presence", podio.profile.reference("presence") - 5.0)
+    assert suggest(["nothing"], profile, chain)?.0 == ["deess", "presence", "compression"]
+}
+
+test "every complaint names real levers with a searchable range" {
+    for word in WORDS {
+        for name in complaint(word)?.levers {
+            let control = lever(name)?
+            assert control.low() <= control.rest && control.rest <= control.high()
+            assert (control.high() - control.low()) <= 8.0 * control.resolution
+        }
+    }
+}

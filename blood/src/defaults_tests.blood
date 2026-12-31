@@ -1,0 +1,83 @@
+namespace podio.config
+
+test "all shipped rigs load; default is neutral with just highpass, compressor and deesser running" {
+    provide { std.sys.Host } {
+        let rigs = podio.rigs.Rigs { directories: ["data/rigs"] }
+        let names = rigs.names()?
+        assert names == ["default", "foz", "foz_dji", "josh", "josh_dji"]
+        for name in names { assert !load_take("x/$name.mp4", rigs, .None, .None)?.chain.is_empty() }
+        let data = read(rigs.find("default")?)?
+        assert data.get("audio_delay_frames").is_none()
+        let enabled_stages: Vec<str> = []
+        for spec in specs(data, "default")? {
+            let built = podio.stages.build_stage(spec)?.settings
+            let enabled = podio.stages.flag(built, "enabled")
+            if enabled { enabled_stages.push(spec.name()) }
+            let plain = Spec.new()
+            plain.fields.insert("name", .Str(spec.name()))
+            plain.fields.insert("enabled", .Bool(enabled))
+            assert podio.episode.same(built.value(), podio.stages.build_stage(plain)?.settings.value())
+        }
+        assert enabled_stages == ["highpass", "compressor", "deesser"]
+    }
+}
+
+test "a missing named rig never falls back; an empty rig just levels" {
+    provide { std.sys.MemFs } {
+        let rigs = podio.rigs.Rigs { directories: ["rigs"] }
+        std.sys.Fs.make_dir_all("rigs")?
+        std.sys.write_text("rigs/ian.toml", "")?
+        std.sys.write_text("rigs/default.toml", "")?
+        std.sys.write_text("audio.toml", "[takes.intro]\nrig='ian'\n[takes.clip]\nrig='jsoh'")?
+        assert load_take("ian.mp4", rigs, .None, .Some("default"))?.chain.is_empty()
+        assert load_take("ian.mp4", rigs, .None, .Some("default"))?.rig == "ian"
+        assert load_take("intro.wav", rigs, .None, .Some("default"))?.rig == "ian"
+        assert load_take("new.wav", rigs, .Some("ian"), .Some("default"))?.rig == "ian"
+        try {
+            let _ = load_take("clip.wav", rigs, .None, .Some("default"))?;
+            assert false
+        }
+        catch {
+            Invalid { message } => { assert message.contains("no rig 'jsoh' for clip.wav") },
+            _ => ?
+        }
+    }
+}
+
+namespace podio.wordlist
+
+test "shipped stems cover all former spellings, keep lookalikes and match punctuated terms" {
+    provide { std.sys.Host } {
+        let rules = from_file("data/wordlist.toml")?
+        for text in ["dipshit", "dipshits", "fuck", "Fucks,", "fucking", "fucked", "fucker", "Fuckers,", "motherfucker",
+            "Motherfuckers,",
+            "motherfucked", "Motherfucking,", "shit", "shits", "shit's", "shitbird", "shitting", "Shitty,", "Bullshit,",
+            "cunt", "cocksucker", "Assholes!"] {
+            let spans = find_spans([timed(text, 0)], rules)
+            let term = if text.contains("fuck") || text.starts_with("Fuck") { "fuck" }
+            else if text.contains("shit") || text.starts_with("Shit") { "shit" }
+            else { podio.text.normalize(text) }
+            assert spans.len() == 1 && spans[0].term == term
+        }
+        for text in ["class", "assassin", "cockpit", "shiitake", "shitake", "mishit", "Scunthorpe", "peacock"] {
+            assert find_spans([timed(text, 0)], rules).is_empty()
+        }
+    }
+}
+
+test "use the minimum phrase confidence and fall back when every stem character lacks times" {
+    let rules = parse("terms=['son of a bitch', 'shitbird']\nstems=['shit']")?
+    let words: Vec<podio.manifest.Word> = [timed("son", 1), timed("of", 4), timed("a", 6), timed("Bitch!", 7)]
+    words[1].confidence = 0.4
+    let spans = find_spans(words, rules)
+    assert spans.len() == 1 && spans[0].term == "son of a bitch" && spans[0].confidence == 0.4
+    assert spans[0].start == 1.0 && spans[0].end == words[3].end
+    let word = timed("shitbird", 2)
+    for index in 0..4 {
+        word.chars[index].start = .None;
+        word.chars[index].end = .None
+    }
+    let fallback = find_spans([word], rules)
+    assert fallback.len() == 1 && fallback[0].term == "shit" && fallback[0].start == 2.0 && fallback[0].end == 10.0
+    assert find_spans([timed("fuck", 0)], parse("terms=[]")?).is_empty()
+}

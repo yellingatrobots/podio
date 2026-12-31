@@ -1,0 +1,38 @@
+namespace podio.levels
+
+test "unity, six decibels down, and the same last bit as Python" {
+    provide { Libm } {
+        assert db_to_linear(0.0) == 1.0
+        assert (db_to_linear(-6.0) - 0.5012).abs() < 0.0001
+        assert db_to_linear(-92.24942064098971) == 2.4407818656211867e-05
+    }
+}
+
+test "a fixed level or a reference to the floor" {
+    let measured = Measured { floor_db: -51.5 }
+    assert resolve_db(.Number(-39.5), measured)? == -39.5
+    assert resolve_db(.Text("floor"), measured)? == -51.5
+    assert resolve_db(.Text(" floor + 12 "), measured)? == -39.5
+    assert resolve_db(.Text("floor-3"), measured)? == -54.5
+    assert resolve_db(.Text("floor+12"), measured)? == -39.5
+    let .Err(error) = try resolve_db(.Text("ceiling+12"), measured) else {
+        assert false;
+        return
+    }
+    assert error.message.contains("ceiling")
+}
+
+test "a sine's peak stays within full scale" {
+    provide { Libm } {
+        assert tone_amplitude(0.0, 2147483647) == 2147483647
+        let peak = tone_amplitude(-27.0, 2147483647).to_f64() / 2147483647.0
+        assert (peak - 0.0631).abs() < 0.000631
+    }
+}
+
+test "delivery gain, settling and encoded peak and loudness limits" {
+    assert delivery_gain(-24.0) == 8.0 && delivery_gain(-12.5) == -3.5
+    assert delivery_settled(-16.15) && !delivery_settled(-18.0)
+    assert meets_delivery(-16.4, -1.2)
+    assert !meets_delivery(-16.0, -0.8) && !meets_delivery(-17.3, -3.0)
+}

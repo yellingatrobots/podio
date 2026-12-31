@@ -1,0 +1,36 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Step { name: str, value: Option<str> }
+@derive(std.Json)
+priv struct Start { media: str, seed: u64, words: str, steps: Vec<Step>, difference: f64,
+    profile: podio.profile.Profile }
+
+priv fn tune_case(line: str, screens: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed,
+    std.json.Bad, podio.config.Invalid } {
+    let input = std.json.decode<Start>(line)?
+    let media = input.media
+    let rigs = podio.rigs.Rigs { directories: ["data/rigs"] }
+    let opts = podio.tune.Options { rigs: rigs.clone(), models: "out", data: "data", play: false }
+    let take = podio.config.load_take(media, rigs, .None, .Some("default"))?
+    let of_rig = podio.config.rig_chain(rigs, take.rig)?
+    let begun = podio.tune.Begun { media: media.clone(), take, of_rig, profile: input.profile }
+    let start = podio.tune.started(begun, input.words, opts, input.seed)?
+    let _ = start.keep(media)?
+    for step in input.steps {
+        let open = podio.tune.opened(media, opts)?
+        open.apply(step.name, step.value)?
+        let _ = open.keep(media)?
+    }
+    let current = podio.tune.opened(media, opts)?
+    let pos = podio.session.replay(current.session)?
+    let report = current.report(media, pos)?
+    if report.pair.is_some() { report.set_difference(input.difference) }
+    if screens {
+        let menu = podio.interact.menu(report, false)
+        return std.json.encode<Vec<str>>([podio.interact.measured(begun)?, podio.interact.opened(report),
+            podio.interact.screen(report, menu)?, podio.interact.prompt(menu), podio.interact.screen(report, "end")?])
+    }
+    let text = std.sys.Fs.read_text(podio.tune.file(media, podio.tune.SESSION))?
+    std.json.encode<Vec<str>>([text, podio.json.pretty(report, 2)?])
+}

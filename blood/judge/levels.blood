@@ -1,0 +1,38 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct LevelCase {
+    @std.Json(rename: "db") decibels: f64
+    peak: f64
+    lufs: f64
+    scale: i64
+    @std.Json(raw) value: str
+}
+
+@derive(std.Json)
+priv struct Levels {
+    @std.Json(raw) resolved: str
+    linear: f64
+    amplitude: i64
+    gain: f64
+    settled: bool
+    meets: bool
+}
+
+priv fn level_case(line: str) -> str needs { podio.levels.Libm } fails { std.json.Bad } {
+    let input = std.json.decode<LevelCase>(line)?
+    let value = std.json.Cursor.new(input.value)
+    let setting: podio.levels.Decibels = if value.kind()? is .Str { .Text(value.as_str()?) }
+    else { .Number(value.as_f64()?) }
+    let resolved = try { std.json.encode(podio.levels.resolve_db(setting, floor_db: input.decibels)?) } catch {
+        podio.levels.Invalid { message } => std.json.encode(message)
+    }
+    std.json.encode(Levels {
+        resolved,
+        linear: podio.levels.db_to_linear(input.decibels),
+        amplitude: podio.levels.tone_amplitude(input.decibels, input.scale),
+        gain: podio.levels.delivery_gain(input.lufs),
+        settled: podio.levels.delivery_settled(input.lufs),
+        meets: podio.levels.meets_delivery(input.lufs, input.peak)
+    })
+}

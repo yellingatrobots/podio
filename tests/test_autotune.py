@@ -6,14 +6,22 @@ import re
 import shutil
 import subprocess
 import tomllib
-from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-import podio
-from podio.autotune import propose
-from podio.profile import MID, REFERENCE_ESS_DB, REFERENCE_TONE, measure
+from blood.judge.probes import RIGS, propose
+from blood.judge.probes import profile as measure
+
+MID = "mid"
+REFERENCE_ESS_DB = -10.7
+REFERENCE_TONE = dict(boom=-4.2, mud=1.6, box=3.7, presence=-5.0, sibilance=-15.8, air=-23.3)
+
+
+def replace(profile, **changes):
+    return SimpleNamespace(**(vars(profile) | changes))
+
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
@@ -21,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 
 #: The chain of the shipped rig `default`: what a new take starts from.
 CHAIN = tomllib.loads(
-    (Path(podio.__file__).parent / "data" / "rigs" / "default.toml").read_text()
+    (RIGS / "default.toml").read_text()
 )["stage"]
 
 #: The made voice: one tone in each band of the tone.
@@ -407,9 +415,8 @@ def test_proposed_again_for_its_own_chain_nothing_changes(off):
 
 def test_a_clipped_take_is_warned_of_and_nothing_is_changed_for_it(off):
     clipped = replace(off, true_peak_db=0.4)
-    assert clipped.clipped
-
     proposal = propose(clipped, CHAIN)
+    assert proposal.clipped
 
     (warning,) = proposal.warnings
     assert warning == (

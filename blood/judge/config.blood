@@ -1,0 +1,34 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Search { given: Option<str>, shipped: str, root: str, target: str }
+@derive(std.Json)
+priv struct Found { names: Vec<str>, path: str, write: str }
+
+priv fn configuration(name: str, line: str) -> str needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    try {
+        if name == "rigs" {
+            let input = std.json.decode<Search>(line)?
+            let rigs = podio.config.find_rigs(input.given, input.shipped, input.root)?
+            return std.json.encode(Found { names: rigs.names()?, path: rigs.find(input.target)?,
+                write: podio.config.rigs_to_write(input.given, input.root)? })
+        }
+        if name == "discovery" { return std.json.encode(podio.config.find_takes(std.json.decode<str>(line)?)?) }
+        let data = podio.config.parse("judge", std.json.decode<str>(line)?)?
+        if name == "values" {
+            let .Some(value) = data.get("value") else {
+                assert false;
+                return ""
+            }
+            return std.json.encode(podio.config.toml_value(value))
+        }
+        let chain = podio.config.specs(data, "judge")?
+        let overrides = podio.config.table(data, "settings", "judge", "settings")?
+        let merged = podio.config.merge_chain(chain, overrides)?
+        std.json.encode(podio.config.toml_value(podio.config.as_array(merged)))
+    } catch {
+        podio.config.Invalid { message } => std.json.encode(message),
+        _ => ?
+    }
+}

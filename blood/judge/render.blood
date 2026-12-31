@@ -1,0 +1,64 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct RenderCommand { source: str, filters: str, dest: str }
+
+priv fn render_command(line: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.json.Bad } {
+    let input = std.json.decode<RenderCommand>(line)?
+    std.json.encode(podio.ffmpeg.Ffmpeg.new().render(input.source, input.filters, input.dest))
+}
+
+@derive(std.Json)
+priv struct RenderCase { source: str, dest: str, edits: str, freq: f64 }
+
+priv fn render_case(line: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
+    podio.levels.Libm }
+    fails { std.json.Bad, std.sys.IoError, std.Malformed, podio.bleep.Invalid, podio.ffmpeg.Failed } {
+    let input = std.json.decode<RenderCase>(line)?
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    let shape = ffmpeg.audio_shape(input.source)?
+    let partial = podio.ffmpeg.partial(input.dest)
+    defer podio.ffmpeg.discard(partial)?
+    podio.bleep.render_file(ffmpeg, input.source, input.edits, partial, input.freq)?
+    std.sys.Fs.rename(partial, input.dest)?
+    let _ = podio.ffmpeg.run(ffmpeg.normalize(input.source, "${input.dest}.wav", podio.ffmpeg.ASR_RATE))?
+    std.json.encode<Vec<u64>>([shape.rate, shape.channels])
+}
+
+priv fn profile_file(path: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, podio.levels.Libm }
+    fails { std.sys.IoError, podio.ffmpeg.Failed, podio.config.Invalid } {
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    let profile = podio.profile.measure(ffmpeg, path)?
+    let speech = podio.speech.find(ffmpeg, path)?
+    "[${std.json.encode(profile)},${std.json.encode(speech)}]"
+}
+
+priv fn measure_case(path: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, podio.levels.Libm }
+    fails { std.sys.IoError } {
+    try { std.json.encode(podio.profile.measure(podio.ffmpeg.Ffmpeg.new(), path)?) } catch {
+        podio.ffmpeg.Failed { message } => std.json.encode(message),
+        _ => ?
+    }
+}
+
+priv fn play_case(paths: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError } {
+    try {
+        podio.ffmpeg.Ffmpeg.new().play(paths)?
+        "null"
+    } catch {
+        podio.ffmpeg.Failed { message } => std.json.encode(message),
+        _ => ?
+    }
+}
+
+priv fn decoder_case() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    std.json.encode<Vec<str>>([
+        ffmpeg.exe.clone(),
+        ffmpeg.analyse("ian.wav")[0].clone(),
+        ffmpeg.normalize("ian.wav", "normalized.wav", 16000)[0].clone()
+    ])
+}

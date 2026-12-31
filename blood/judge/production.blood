@@ -1,0 +1,95 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Comparison {
+    source: str
+    @std.Json(raw) first: str
+    @std.Json(raw) second: str
+    floor: f64
+    start: f64
+    seconds: f64
+    directory: str
+}
+
+priv fn pairs_case(line: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+    podio.levels.Libm }
+    fails { std.json.Bad, std.sys.IoError, podio.config.Invalid, podio.ffmpeg.Failed } {
+    let input = std.json.decode<Comparison>(line)?
+    let chains = podio.session.Pair {
+        first: podio.session.read_chain(input.first)?,
+        second: podio.session.read_chain(input.second)?
+    }
+    let measured = podio.levels.Measured { floor_db: input.floor }
+    let pair = podio.pairs.render(podio.ffmpeg.Ffmpeg.new(), input.source, chains, measured, "out",
+        input.start, input.seconds, input.directory)?
+    std.json.encode(pair.difference_lu)
+}
+
+@derive(std.Json)
+priv struct Censor { source: str, directory: str, rules: str, confidence: f64 }
+
+priv fn censor_case(line: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock,
+    podio.levels.Libm, std.os.Libc }
+    fails { std.json.Bad, std.sys.IoError, std.Malformed, podio.transcribe.Failed, podio.ffmpeg.Failed,
+    podio.bleep.Invalid, podio.config.Invalid } {
+    let input = std.json.decode<Censor>(line)?
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    let options = podio.detect.Detection { inset: 0.025, min_confidence: input.confidence }
+    let rules = try { podio.wordlist.from_file(input.rules)? } catch {
+        podio.wordlist.Invalid { message } => fail podio.config.Invalid { message },
+        _ => ?
+    }
+    let stem = podio.path.stem(input.source)
+    let detected = podio.censor.detect_into(ffmpeg, podio.transcribe.Adapter.new(), input.source, input.directory,
+        stem, rules, options, podio.censor.threads())?
+    let _ = podio.censor.splice(ffmpeg, input.source, detected, input.directory, stem)?
+    let output = podio.censor.output_path(input.source, input.confidence > 0.0)
+    "[${detected.spans.len()},${std.json.encode(output)}]"
+}
+
+@derive(std.Json)
+priv struct Batch { files: Vec<str>, rules: str, keep: Option<str>, bleep: bool, parallel: u64 }
+
+priv fn prep_case(line: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock,
+    podio.levels.Libm, std.tasks.Tasks, std.os.Libc }
+    fails { std.json.Bad, std.sys.IoError, std.Malformed, podio.config.Invalid } {
+    let input = std.json.decode<Batch>(line)?
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    let options = podio.prep.Options {
+        rigs: podio.rigs.Rigs { directories: ["data/rigs"] }, rig: .Some("default"), models: "out",
+        default_wordlist: input.rules, detection: .{}, keep_temp: input.keep, bleep: input.bleep
+    }
+    let jobs = try { podio.prep.plan(ffmpeg, input.files, options)? } catch {
+        podio.wordlist.Invalid { message } => fail podio.config.Invalid { message },
+        _ => ?
+    }
+    std.json.encode(podio.prep.run(ffmpeg, jobs, input.parallel))
+}
+
+@derive(std.Json, Copy)
+priv struct BusCase { level: f64, compress: bool }
+
+priv fn bus_case(line: str) -> str needs { std.sys.Fs, podio.levels.Libm }
+    fails { std.json.Bad, std.sys.IoError, podio.config.Invalid } {
+    let input = std.json.decode<BusCase>(line)?
+    std.json.encode(podio.master.bus_chain(input.level, input.compress)?)
+}
+
+@derive(std.Json)
+priv struct MasterCase { source: str, default_path: str, output: str, compress: bool }
+
+priv fn master_case(line: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process, podio.levels.Libm }
+    fails { std.json.Bad, std.sys.IoError, podio.config.Invalid, podio.ffmpeg.Failed } {
+    let input = std.json.decode<MasterCase>(line)?
+    assert podio.master.output_path(input.source) == input.default_path
+    let result = podio.master.master(podio.ffmpeg.Ffmpeg.new(), input.source, input.output, input.compress)?
+    std.json.encode<Vec<f64>>([
+        result.source.integrated, result.source.peak, result.leveled.gain_db,
+        result.leveled.rendered.integrated, result.leveled.rendered.peak,
+        result.delivered.integrated, result.delivered.peak
+    ])
+}

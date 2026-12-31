@@ -1,0 +1,172 @@
+namespace podio.ffmpeg
+
+pub const WORKING_RATE: u64 = 48000
+pub const ASR_RATE: u64 = 16000
+pub const FLOOR_WINDOW_SAMPLES: u64 = WORKING_RATE / 10
+pub const SPEECH_WINDOW_SAMPLES: u64 = WORKING_RATE / 100
+pub const SILENCE_LIMIT_DB: f64 = -100.0
+priv const OVERSAMPLED_RATE: u64 = WORKING_RATE * 4
+priv const METER: str = "ebur128=peak=true"
+priv const RMS: str = "lavfi.astats.Overall.RMS_level"
+priv const SAMPLES: str = "lavfi.astats.Overall.Number_of_samples"
+
+@derive(Show)
+pub struct Failed { pub message: str }
+
+// Resolve the executable once per invocation so a stale wrapper warns once,
+// and every pass (including the ASR decode) uses the same binary.
+pub struct Ffmpeg { pub exe: str }
+pub fn Ffmpeg.new() -> Ffmpeg needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let chosen = std.sys.Env.var("PODIO_FFMPEG") ?? ""
+    if !chosen.is_empty() {
+        if std.sys.which(chosen, .AllowScripts) is .Some(path) { return Ffmpeg { exe: path.clone() } }
+        let reason = "podio: $$PODIO_FFMPEG names $chosen, which is not there"
+        std.sys.Stdio.eprintln("$reason; using the ffmpeg on PATH. Reinstall podio to use its own.")
+    }
+    Ffmpeg { exe: "ffmpeg" }
+}
+
+@derive(Copy)
+pub struct Shape { pub rate: u64, pub channels: u64 }
+@derive(Copy)
+pub struct Excerpt { pub start: f64, pub seconds: f64, pub lead: f64 }
+
+// Always map the first audio stream. The default may select another stream
+// with more channels, or decode a picture just to send it to the null muxer.
+priv fn base(ffmpeg: Ffmpeg, src: str) -> Vec<str> {
+    [ffmpeg.exe.clone(), "-hide_banner", "-nostats", "-y", "-i", src.clone(), "-map", "0:a:0", "-af"]
+}
+priv fn meter(ffmpeg: Ffmpeg, src: str, move filter: str) -> Vec<str> {
+    let cmd = base(ffmpeg, src)
+    cmd.append_move([filter, "-f", "null", "-"])
+    cmd
+}
+@derive(Copy)
+priv enum Depth { Working, Delivery }
+priv fn write(ffmpeg: Ffmpeg, src: str, move filter: str, depth: Depth, dst: str) -> Vec<str> {
+    let cmd = base(ffmpeg, src)
+    let codec = match depth {
+        .Working => "pcm_f32le",
+        .Delivery => "pcm_s24le"
+    }
+    cmd.append_move([filter, "-c:a", codec, dst.clone()])
+    cmd
+}
+
+pub fn Ffmpeg.analyse(ffmpeg: Ffmpeg, src: str) -> Vec<str> {
+    let windows = "aresample=$WORKING_RATE,asetnsamples=n=$FLOOR_WINDOW_SAMPLES"
+    meter(ffmpeg, src, "$windows,astats=metadata=1:reset=1,ametadata=print:key=$RMS:file=-")
+}
+
+pub fn Ffmpeg.speech_levels(ffmpeg: Ffmpeg, src: str, voice: bool) -> Vec<str> {
+    let band = if voice { "highpass=f=100,lowpass=f=1000," } else { "" }
+    // p=0: keep the exact sample count of the last, partial window.
+    let windows = "aresample=$WORKING_RATE,${band}asetnsamples=n=$SPEECH_WINDOW_SAMPLES:p=0"
+    let levels = "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level+Number_of_samples"
+    meter(ffmpeg, src, "$windows,$levels,ametadata=print:file=-")
+}
+
+pub fn Ffmpeg.band_levels(ffmpeg: Ffmpeg, src: str, low: f64, high: f64) -> Vec<str> {
+    let highpass = "highpass=f=${podio.text.general(low)}"
+    let lowpass = "lowpass=f=${podio.text.general(high)}"
+    // Two filters on each side for 24 dB/octave. Float keeps the quietest bands.
+    let band = "aresample=$WORKING_RATE,aformat=sample_fmts=fltp,$highpass,$highpass,$lowpass,$lowpass"
+    let windows = "asetnsamples=n=$SPEECH_WINDOW_SAMPLES:p=0"
+    let levels = "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level"
+    meter(ffmpeg, src, "$band,$windows,$levels,ametadata=print:key=$RMS:file=-")
+}
+
+priv fn working(chain: str) -> str {
+    if chain.is_empty() { "aresample=$WORKING_RATE" } else { "aresample=$WORKING_RATE,$chain" }
+}
+
+pub fn Ffmpeg.render(ffmpeg: Ffmpeg, src: str, chain: str, dst: str) -> Vec<str> {
+    write(ffmpeg, src, "${working(chain)},$METER", .Working, dst)
+}
+
+pub fn Ffmpeg.excerpt(ffmpeg: Ffmpeg, src: str, chain: str, dst: str, clip: Excerpt) -> Vec<str> {
+    assert clip.lead >= 0.0 && clip.lead <= clip.start
+    let seek = std.text.fmt_f64_fixed_ties_even(clip.start - clip.lead, 3)
+    let duration = std.text.fmt_f64_fixed_ties_even(clip.lead + clip.seconds, 3)
+    let lead = std.text.fmt_f64_fixed_ties_even(clip.lead, 3)
+    // Let the dynamics settle on a short lead-in before metering the excerpt.
+    [ffmpeg.exe.clone(), "-hide_banner", "-nostats", "-y", "-ss", seek, "-t", duration, "-i", src.clone(),
+        "-map", "0:a:0", "-af", "${working(chain)},atrim=start=$lead,asetpts=PTS-STARTPTS,$METER",
+        "-c:a", "pcm_f32le", dst.clone()]
+}
+
+pub fn Ffmpeg.gain(ffmpeg: Ffmpeg, src: str, gain: f64, dst: str) -> Vec<str> {
+    write(ffmpeg, src, "volume=${std.text.fmt_f64_fixed_ties_even(gain, 3)}dB,$METER", .Delivery, dst)
+}
+
+pub fn Ffmpeg.normalize(ffmpeg: Ffmpeg, src: str, dst: str, rate: u64) -> Vec<str> {
+    [ffmpeg.exe.clone(), "-y", "-i", src.clone(), "-ac", "1", "-ar", "$rate", "-f", "wav", dst.clone()]
+}
+
+pub fn Ffmpeg.shape_command(ffmpeg: Ffmpeg, src: str) -> Vec<str> {
+    [ffmpeg.exe.clone(), "-v", "error", "-i", src.clone(), "-map", "0:a:0", "-t", "0.05", "-c:a", "pcm_s16le", "-f",
+        "wav",
+        "-"]
+}
+
+pub fn Ffmpeg.decode(ffmpeg: Ffmpeg, src: str) -> Vec<str> {
+    [ffmpeg.exe.clone(), "-v", "error", "-i", src.clone(), "-map", "0:a:0", "-c:a", "pcm_s32le", "-f", "s32le", "-"]
+}
+
+priv fn splice_input(shape: Shape) -> Vec<str> {
+    ["-f", "s32le", "-ar", "${shape.rate}", "-ac", "${shape.channels}", "-i", "-"]
+}
+
+pub fn Ffmpeg.write_pcm(ffmpeg: Ffmpeg, shape: Shape, dst: str) -> Vec<str> {
+    let cmd: Vec<str> = [ffmpeg.exe.clone(), "-y"]
+    cmd.append_move(splice_input(shape))
+    cmd.append_move(["-c:a", "pcm_s24le", dst.clone()])
+    cmd
+}
+
+priv fn audio_codec(dst: str) -> str {
+    match std.text.ascii_lower_str(podio.path.suffix(dst)) {
+        ".mov" | ".mkv" => "pcm_s24le",
+        _ => "aac"
+    }
+}
+
+pub fn Ffmpeg.mux_pcm(ffmpeg: Ffmpeg, src: str, shape: Shape, dst: str) -> Vec<str> {
+    let cmd: Vec<str> = [ffmpeg.exe.clone(), "-y", "-i", src.clone()]
+    cmd.append_move(splice_input(shape))
+    cmd.append_move(["-map", "0:v?", "-map", "1:a", "-c:v", "copy", "-c:a", audio_codec(dst), "-shortest", dst.clone()])
+    cmd
+}
+
+pub fn Ffmpeg.measure(ffmpeg: Ffmpeg, src: str) -> Vec<str> { meter(ffmpeg, src, METER.clone()) }
+
+pub fn Ffmpeg.level(ffmpeg: Ffmpeg, src: str, gain: f64, dst: str) -> Vec<str> needs { podio.levels.Libm } {
+    let limit = std.text.fmt_f64_fixed_ties_even(podio.levels.db_to_linear(podio.levels.LIMITER_CEILING_DB), 5)
+    // Oversample the sample-peak limiter; compensate look-ahead and disable
+    // its automatic normalization. Loudness comes from the static gain.
+    let volume = "volume=${podio.text.general(gain)}dB"
+    let limiter = "alimiter=limit=$limit:level=false:latency=true"
+    let chain = "$volume,aresample=$OVERSAMPLED_RATE,$limiter,aresample=$WORKING_RATE,$METER"
+    write(ffmpeg, src, move chain, .Delivery, dst)
+}
+
+pub fn Ffmpeg.video(ffmpeg: Ffmpeg, src: str, audio: str, dst: str, delay: f64, pad: bool, comment: str) -> Vec<str> {
+    let filters: Vec<str> = []
+    if delay > 0.0 { filters.push("adelay=delays=${podio.text.general(delay * 1000.0)}:all=1") }
+    if delay < 0.0 { filters.append_move(["atrim=start=${podio.text.general(-delay)}", "asetpts=PTS-STARTPTS"]) }
+    if pad { filters.push("apad") }
+    let cmd: Vec<str> = [ffmpeg.exe.clone(), "-hide_banner", "-y", "-i", src.clone(), "-i", audio.clone(),
+        "-map", "0:v?", "-map", "1:a", "-map_metadata", "0"]
+    if !comment.is_empty() { cmd.append_move(["-metadata", "comment=$comment"]) }
+    if !filters.is_empty() { cmd.append_move(["-af", std.text.join(filters, ",")]) }
+    let codec = audio_codec(dst)
+    cmd.append_move(["-c:v", "copy", "-c:a", codec.clone()])
+    if codec == "aac" { cmd.append_move(["-b:a", "192k"]) }
+    cmd.append_move(["-movflags", "+faststart", "-shortest", dst.clone()])
+    cmd
+}
+
+pub fn Ffmpeg.tag(ffmpeg: Ffmpeg, audio: str, dst: str, comment: str) -> Vec<str> {
+    [ffmpeg.exe.clone(), "-hide_banner", "-y", "-i", audio.clone(), "-c:a", "copy", "-metadata", "comment=$comment",
+        dst.clone()]
+}

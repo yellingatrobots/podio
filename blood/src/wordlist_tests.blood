@@ -1,0 +1,90 @@
+namespace podio.wordlist
+
+priv fn timed(text: str, start: u64) -> podio.manifest.Word {
+    let chars: Vec<podio.manifest.Char> = []
+    for character in text.chars() {
+        let seconds = (start + chars.len()).to_f64()
+        let letter = ""
+        std.text.push_char(mut letter, character)
+        chars.push(podio.manifest.Char { text: letter, start: .Some(seconds), end: .Some(seconds + 1.0) })
+    }
+    podio.manifest.Word { text: text.clone(), start: start.to_f64(), end: (start + chars.len()).to_f64(), chars }
+}
+
+test "phrase beats stem beats term; allowlist shields phrases too" {
+    let rules = parse(r#"terms = ["shitbird", "shitbird flies", "shitbird flies high", "oh class"]
+stems = ["shi", "shit", "ass"]
+allowlist = ["class"]"#)?
+    let words: Vec<podio.manifest.Word> = [timed("Shitbird!", 0), timed("flies", 10), timed("high", 16),
+        timed("oh", 20), timed("class", 23), timed("...shitbird", 30)]
+    let spans = find_spans(words, rules)
+    assert spans.len() == 2
+    assert spans[0].term == "shitbird flies high"
+    assert spans[0].source_text == "Shitbird! flies high"
+    assert spans[1].term == "shit"
+    assert spans[1].start == 33.0 && spans[1].end == 37.0
+    assert !spans[1].start_inside_word && spans[1].end_inside_word
+}
+
+test "leftmost nonoverlapping stems use character times, not bytes" {
+    let rules = parse("terms=[]\nstems=['shit']")?
+    let word = timed("😊éshitshit!", 0)
+    word.chars[5].end = .None
+    let spans = find_spans([word], rules)
+    assert spans.len() == 2
+    assert spans[0].start == 2.0 && spans[0].end == 5.0
+    assert spans[1].start == 6.0 && spans[1].end == 10.0
+    assert spans[1].start_inside_word && !spans[1].end_inside_word
+}
+
+test "whole word fallback and explicit stems only" {
+    let word = podio.manifest.Word { text: "bullshit", start: 2.0, end: 2.8 }
+    assert find_spans([word.clone()], parse("terms=['shit']")?).is_empty()
+    let spans = find_spans([word], parse("terms=[]\nstems=['shit']")?)
+    assert spans[0].start == 2.0 && spans[0].end == 2.8
+    assert !spans[0].start_inside_word && !spans[0].end_inside_word
+}
+
+test "exact terms keep their spelling and stems use just the timed letters, not punctuation" {
+    let rules = parse("terms=['damn','shitbird']\nstems=['shit']")?
+    let exact = find_spans([timed("hey", 0), timed("Damn!", 4)], rules)
+    assert exact.len() == 1 && exact[0].term == "damn" && exact[0].source_text == "Damn!"
+    assert exact[0].start == 4.0 && exact[0].end == 9.0
+    assert find_spans([timed("damn", 0)], parse("terms=['damn']\nallowlist=['damn']")?).is_empty()
+    let spans = find_spans([timed("Shitbird!", 0), timed("bullshit", 10), timed("Shit.", 20), timed("shitshit", 30)],
+        rules)
+    assert spans.len() == 5 && spans[0].term == "shit" && spans[0].source_text == "Shitbird!"
+    assert spans[0].start == 0.0 && spans[0].end == 4.0 && !spans[0].start_inside_word && spans[0].end_inside_word
+    assert spans[1].start == 14.0 && spans[1].end == 18.0 && spans[1].start_inside_word && !spans[1].end_inside_word
+    assert spans[2].start == 20.0 && spans[2].end == 24.0 && !spans[2].start_inside_word && !spans[2].end_inside_word
+    assert spans[3].start == 30.0 && spans[3].end == 34.0 && spans[4].start == 34.0 && spans[4].end == 38.0
+}
+
+test "refuse ambiguous and misspelled rules, with the path" {
+    provide { std.sys.MemFs } {
+        try {
+            let _ = from_file("words.toml")?;
+            assert false
+        }
+        catch {
+            Invalid { message } => { assert message == "no wordlist at words.toml" },
+            _ => ?
+        }
+        for(source, why) in [("term=[]", "unknown setting term"), ("allowlist=['class']", "no terms"),
+            ("terms='word'", "terms must be a list"), ("terms=['word',7]", "terms must be a list"),
+            ("terms=['!!!']", "no letters"), ("terms=['']", "no letters"), ("terms=['no -']", "no letters"),
+            ("terms=[]\nallowlist='class'", "allowlist must be a list"), ("terms=[]\nallowlist=['...']", "no letters"),
+            ("terms=[]\nstems=['a b']", "one word"), ("terms=[]\nstems=['!!']", "no letters or digits"),
+            ("terms=[]\nstems='word'", "list of words"), ("terms=[", "words.toml: ")] {
+            std.sys.write_text("words.toml", source)?
+            try {
+                let _ = from_file("words.toml")?;
+                assert false
+            }
+            catch {
+                Invalid { message } => { assert message.starts_with("words.toml: ") && message.contains(why) },
+                _ => ?
+            }
+        }
+    }
+}

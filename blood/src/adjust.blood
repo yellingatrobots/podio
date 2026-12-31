@@ -1,0 +1,35 @@
+namespace podio.adjust
+
+pub const INSET_SECONDS: f64 = 0.03
+
+pub fn adjust_spans(move spans: Vec<podio.manifest.CensorSpan>, inset: f64) -> Vec<podio.manifest.CensorSpan> {
+    for span in mut spans {
+        if !span.start_inside_word { span.start += inset }
+        if !span.end_inside_word { span.end -= inset }
+    }
+    spans.retain { s => s.start < s.end }
+    spans.sort_by { a, b =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    }
+    let merged: Vec<podio.manifest.CensorSpan> = []
+    for span in move spans {
+        let count = merged.len()
+        // A touching pair must not restart the tone from phase zero.
+        if count == 0 || span.start > merged[count - 1].end {
+            merged.push(span)
+        } else {
+            extend(mut merged[count - 1], span)
+        }
+    }
+    merged
+}
+
+priv fn extend(mut previous: podio.manifest.CensorSpan, span: podio.manifest.CensorSpan) {
+    if span.end >= previous.end {
+        previous.end = span.end
+        previous.end_inside_word = span.end_inside_word
+    }
+    previous.term.push(" ${span.term}")
+    previous.source_text.push(" ${span.source_text}")
+    previous.confidence = std.f64.min(previous.confidence, span.confidence)
+}

@@ -1,0 +1,14 @@
+namespace podio.unicode
+
+// Input to the table generator: Blood's Unicode properties for every scalar.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for codepoint in 0u32..0x110000u32 {
+        if codepoint >= 0xd800 && codepoint < 0xe000 { continue }
+        let character = std.text.Char(codepoint)
+        out.push_byte(if std.text.is_alphanumeric(character) { 1 } else { 0 })
+        out.push_u32_le(std.text.lower_char(character))
+        out.push_byte(if std.text.lower_char(character) != std.text.upper_char(character) { 1 } else { 0 })
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}

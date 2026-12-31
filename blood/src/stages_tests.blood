@@ -1,0 +1,82 @@
+namespace podio.stages
+
+priv fn stages(source: str) -> Vec<podio.config.Spec> fails { podio.config.Invalid } {
+    podio.config.specs(podio.config.parse("test", "stage=[$source]")?, "test")?
+}
+
+test "chain order, automatic threshold and disabled stages" {
+    provide { std.sys.MemFs, podio.levels.Libm } {
+        let chain = stages("{name='highpass'}, {name='rnnoise'}, {name='gate'}, {name='deesser'}")?
+        let filters = build_chain(chain, podio.levels.Measured { floor_db: -51.5 }, ".")?
+        assert filters ==
+            "highpass=f=80,agate=threshold=0.01059:range=0.01:ratio=6:attack=5:release=250,deesser=i=0.4:f=0.5:m=0.5"
+        assert build_chain(chain, podio.levels.Measured { floor_db: -77.7 }, ".")?.contains("threshold=0.00052:")
+        let measured = podio.levels.Measured { floor_db: -51.5 }
+        let equalizer = "{name='eq',enabled=true,bands=[{f=250,width=1,gain_db=-2.5}]}"
+        let compressor = "{name='compressor',threshold_db=-18,ratio=3}"
+        let equalized = stages("$equalizer,$compressor")?
+        assert build_chain(equalized, measured,
+            ".")? == "equalizer=f=250:t=q:w=1:g=-2.5,acompressor=threshold=-18dB:ratio=3:attack=5:release=60"
+        assert build_chain(stages("{name='highpass',enabled=false}")?, measured, ".")? == ""
+        assert build_chain(stages("{name='afftdn'}")?, measured,
+            ".")? == "apad=pad_len=1200,afftdn=nf=-51.5:nr=12:tn=1,atrim=start_sample=1200,asetpts=PTS-STARTPTS"
+    }
+}
+
+test "clamp the floor and compensate each denoiser's delay" {
+    provide { std.sys.MemFs, podio.levels.Libm } {
+        let chain = stages("{name='afftdn'}, {name='rnnoise',enabled=true}")?
+        try {
+            check_chain(chain, ".")?;
+            assert false
+        }
+        catch {
+            podio.config.Invalid { message } => {
+                assert message.contains("no RNNoise model") && message.contains("RNNOISE_MODELS") &&
+                    message.contains("--rnnoise-models")
+                assert podio.cli.parse(["prep", "x.wav", "--rnnoise-models",
+                    "models"])?.path("rnnoise-models") == .Some("models")
+            },
+            _ => ?
+        }
+        std.sys.write_text("lq.rnnn", "")?
+        let filters = build_chain(chain, podio.levels.Measured { floor_db: -85.0 }, ".")?
+        let afftdn = "apad=pad_len=1200,afftdn=nf=-80:nr=12:tn=1,atrim=start_sample=1200,asetpts=PTS-STARTPTS"
+        let rnnoise = "apad=pad_len=480,arnndn=m=lq.rnnn,atrim=start_sample=480,asetpts=PTS-STARTPTS"
+        assert filters == "$afftdn,$rnnoise"
+    }
+}
+
+test "refuse bad references, ranges and keys before decoding, in one line" {
+    for(spec, problem) in [("name='gate',threshold_db='flor+12'", "threshold_db: unknown reference 'flor'"),
+        ("name='gate',ratio=0.5", "ratio"), ("name='gate',range_db=6", "range_db"),
+        ("name='compressor',threshold_db=3", "threshold_db"), ("name='compressor',attack_ms=0", "attack_ms"),
+        ("name='eq',bands=[{f=-5,gain_db=1}]", "bands.0.f"), ("name='deesser',frequency=1.5", "frequency")] {
+        let chain = stages("{$spec}")?
+        let .Err(error) = try build_stage(chain[0]) else {
+            assert false;
+            return
+        }
+        assert error.message.starts_with("stage ${chain[0].name()}: ") && error.message.contains(problem)
+    }
+    let bad = stages("{name='gate',thresold_db=-40,ratio=0}")?
+    let .Err(error) = try build_stage(bad[0]) else {
+        assert false;
+        return
+    }
+    assert !error.message.contains("\n") && !error.message.contains("pydantic")
+    assert error.message.contains("unknown setting thresold_db") && error.message.contains("ratio")
+}
+
+test "report nested errors before unknown settings" {
+    let bad = stages("{name='eq',bands=[{f=-5,gain_db=1}],extra=true}")?
+    try {
+        let _ = build_stage(bad[0])?;
+        assert false
+    }
+    catch {
+        podio.config.Invalid { message } => {
+            assert message == "stage eq: bands.0.f: Input should be greater than 0; unknown setting extra"
+        }
+    }
+}

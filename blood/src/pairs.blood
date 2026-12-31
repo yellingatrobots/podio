@@ -1,0 +1,86 @@
+namespace podio.pairs
+
+pub const FIRST: str = "first.wav"
+pub const SECOND: str = "second.wav"
+priv const LEAD_SECONDS: f64 = 2.0
+priv const NO_LOUDNESS_LUFS: f64 = -70.0
+
+pub struct Pair { pub first: str, pub second: str, pub difference_lu: f64 }
+
+priv enum Pass { Read(podio.ffmpeg.Loudness), Error(podio.ffmpeg.Failed), IoError(std.sys.IoError) }
+
+priv fn both(commands: Vec<Vec<str>>) -> Vec<podio.ffmpeg.Loudness> needs { std.sys.Process, std.tasks.Tasks }
+    fails { podio.ffmpeg.Failed, std.sys.IoError } {
+    let passes: Vec<Pass> = std.tasks.for_n_bounded(2, 2) { i =>
+        try { Pass.Read(podio.ffmpeg.parse_loudness(podio.ffmpeg.run(commands[i])?)?) } catch {
+            podio.ffmpeg.Failed { message } => Pass.Error(podio.ffmpeg.Failed { message }),
+            std.sys.IoError { path, kind } => Pass.IoError(std.sys.IoError { path, kind })
+        }
+    }
+    let levels: Vec<podio.ffmpeg.Loudness> = []
+    for result in move passes {
+        match move result {
+            .Read(level) => levels.push(level),
+            .Error(error) => fail error,
+            .IoError(error) => fail error
+        }
+    }
+    levels
+}
+
+// One peak over the limit lowers both excerpts, never just one of them.
+priv fn gains(levels: Vec<podio.ffmpeg.Loudness>) -> Vec<f64> {
+    let gain = [podio.levels.delivery_gain(loudness.integrated) for loudness in levels]
+    let over = 0.0f64
+    for index in 0..2 { over = std.f64.max(over, levels[index].peak + gain[index] - podio.levels.TRUE_PEAK_LIMIT_DB) }
+    [gain[0] - over, gain[1] - over]
+}
+
+pub fn render(ffmpeg: podio.ffmpeg.Ffmpeg, source: str, chains: podio.session.Pair, measured: podio.levels.Measured,
+    models: str, start: f64, seconds: f64, directory: str) -> Pair
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks, podio.levels.Libm }
+    fails { podio.config.Invalid, podio.ffmpeg.Failed, std.sys.IoError } {
+    let clip = podio.ffmpeg.Excerpt { start, seconds, lead: std.f64.min(LEAD_SECONDS, start) }
+    let filters = [podio.stages.build_chain(chains.first, measured, models)?, podio.stages.build_chain(chains.second,
+            measured, models)?]
+    std.sys.Fs.make_dir_all(directory)?
+    let first = podio.path.join(directory, FIRST)
+    let second = podio.path.join(directory, SECOND)
+    let partial_first = podio.ffmpeg.partial(first)
+    let partial_second = podio.ffmpeg.partial(second)
+    let tmp = podio.path.temporary()?
+    let difference = try {
+        let one = podio.path.join(tmp, FIRST)
+        let two = podio.path.join(tmp, SECOND)
+        let loudness = both([ffmpeg.excerpt(source, filters[0], one, clip), ffmpeg.excerpt(source, filters[1], two,
+                clip)])?
+        for level in loudness {
+            if level.integrated <= NO_LOUDNESS_LUFS {
+                let excerpt = "the excerpt at ${podio.text.general(start)} s of ${podio.path.file(source)}"
+                fail podio.config.Invalid {
+                    message: "$excerpt is silent through the chain: there is no loudness to match the pair at"
+                }
+            }
+        }
+        let gain = gains(loudness)
+        try {
+            let out = both([ffmpeg.gain(one, gain[0], partial_first), ffmpeg.gain(two, gain[1], partial_second)])?
+            podio.ffmpeg.publish(first)?
+            podio.ffmpeg.publish(second)?
+            (out[0].integrated - out[1].integrated).abs()
+        } catch {
+            error => {
+                podio.ffmpeg.discard(partial_first)?;
+                podio.ffmpeg.discard(partial_second)?;
+                fail error
+            }
+        }
+    } catch {
+        error => {
+            std.sys.Fs.remove_tree(tmp)?;
+            fail error
+        }
+    }
+    std.sys.Fs.remove_tree(tmp)?
+    Pair { first, second, difference_lu: difference }
+}

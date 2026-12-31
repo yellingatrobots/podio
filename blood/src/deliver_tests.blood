@@ -1,0 +1,30 @@
+namespace podio.deliver
+
+test "stop on the first settled pass or add each remaining shortfall to the next gain" {
+    let one = correct(-30.0) { gain, index =>
+        assert gain == 14.0 && index == 0
+        podio.ffmpeg.Loudness { integrated: -16.1, peak: -1.5 }
+    }
+    assert one.passes == 1 && one.gain_db == 14.0 && one.settled
+    let asked = [14.0f64, 16.0, 16.5]
+    let script = [-18.0f64, -16.5, -16.0]
+    let many = correct(-30.0) { gain, index =>
+        assert gain == asked[index]
+        podio.ffmpeg.Loudness { integrated: script[index], peak: -1.5 }
+    }
+    assert many.passes == 3 && many.gain_db == 16.5 && many.rendered.integrated == -16.0 && many.settled
+}
+
+test "correct the shortfall against the same source" {
+    let result = correct(-24.0) { gain, index =>
+        assert gain == 8.0 + index.to_f64() * 2.0
+        podio.ffmpeg.Loudness { integrated: if index == 0 { -18.0 } else { -16.1 }, peak: -1.5 }
+    }
+    assert result.passes == 2 && result.settled && result.gain_db == 10.0
+}
+
+test "the last gain is the one kept even when the pass limit is hit" {
+    let result = correct(-24.0) { _, _ => podio.ffmpeg.Loudness { integrated: -18.0, peak: -1.5 } }
+    assert result.passes == 4 && !result.settled && result.gain_db == 14.0
+    assert unsettled(result) == "leveling did not settle in 4 passes: I -18.0 LUFS at +14.0 dB, target -16 LUFS"
+}

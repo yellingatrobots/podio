@@ -1,0 +1,68 @@
+namespace format
+
+test "formatting keeps every token and a second pass changes nothing"(seed: u64) {
+    let source = "fn sum(values:Vec<i64>)->i64 { let total=0; for value in values {total+=value}; total }\n"
+    for _index in 0..seed % 12 {
+        source.push("let result=match value{.Some(n)=>f(n,2),.None=>-1}\n")
+    }
+    let pretty = formatted(source)?
+    assert formatted(pretty)? == pretty
+    let before = tokens_of(source)?
+    let after = tokens_of(pretty)?
+    assert before.map({ token => token.text.clone() }) == after.map({ token => token.text.clone() })
+}
+
+test "one statement per line, one arm per line, not one argument per line" {
+    let input = "fn add(n:i64)->i64{let pair:[i64;2]=[n,-1];match n{0=>pair[1],_=>f(n,2)+1}}"
+    assert formatted(input)? ==
+        r#"fn add(n: i64) -> i64 {
+    let pair: [i64; 2] = [n, -1];
+    match n {
+        0 => pair[1],
+        _ => f(n, 2) + 1
+    }
+}
+"#
+}
+
+test "quoted interpolations, raw multiline strings and comments are opaque" {
+    let text = r##"let name = "${call("a,b", "//")} = \"" // ;a+b, x=>y
+let message = r#"a=>b,
+  c;  d"#
+"##
+    assert formatted(text)? == text
+}
+
+test "a character can quote a delimiter, an operator or a quote" {
+    let text = r#"if byte == '"' || byte == '\\' || byte == '-' || byte == '\'' { return "${show('}')}" }
+"#
+    assert formatted(text)? == text
+}
+
+test "a nested match owns its commas even inside a call" {
+    let input = "write(match value{.Some(n)=>n,.None=>0,},\nother)"
+    assert formatted(input)? == r#"write(match value {
+    .Some(n) => n,
+    .None => 0,
+},
+    other)
+"#
+}
+
+test "tuple and unit types have no spaces around their angles" {
+    assert formatted("let rows:Vec<(str,Result<(),Error>)>=[]")? == "let rows: Vec<(str, Result<(), Error>)> = []\n"
+}
+
+test "break before a method or after a comma or logical operator" {
+    let name =
+        "long_name_0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    for line in ["f($name, next_argument)", "$name && next_argument", "$name || next_argument", "$name.method_name()"] {
+        let output = formatted(line)?
+        assert output.contains("\n    ")
+        assert formatted(output)? == output
+        for row in output.lines() { assert row.len() <= COLUMNS }
+    }
+    assert formatted("lines.push(\"$name$name\")")? == "lines.push(\n    \"$name$name\")\n"
+    let unbreakable = "// $name$name\nlet text =\n    \"$name$name\"\n"
+    assert formatted(unbreakable)? == unbreakable
+}

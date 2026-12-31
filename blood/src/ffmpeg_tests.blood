@@ -1,0 +1,77 @@
+namespace podio.ffmpeg
+
+test "exclude digital silence, use window levels and exact sample counts" {
+    let report = r#"lavfi.astats.Overall.RMS_level=-inf
+lavfi.astats.Overall.Number_of_samples=480.00000
+lavfi.astats.Overall.RMS_level=-100
+lavfi.astats.Overall.Number_of_samples=43.00000
+lavfi.astats.Overall.RMS_level=-69.3
+"#
+    assert parse_window_samples(report)? == 523
+    let levels = parse_window_levels(report)?
+    assert levels == [std.f64.NEG_INFINITY, -100.0, -69.3]
+    assert parse_window_samples("")? == 0
+    assert parse_noise_floor(report)? == -69.3
+    let .Err(silent) = try parse_noise_floor("lavfi.astats.Overall.RMS_level=-inf") else {
+        assert false;
+        return
+    }
+    assert silent.message.contains("noise floor")
+    let windows = ""
+    for value in [-70i64, -69, -68, -60, -50, -40, -30, -20, -15, -10, -10, -10, -10, -10, -10, -10, -10, -10, -10,
+        -10] {
+        windows.push("$RMS=$value.0\n")
+    }
+    assert parse_noise_floor(windows)? == -69.0
+    assert parse_noise_floor("$RMS=-inf\n$RMS=-inf\n$windows")? == -69.0
+    assert parse_noise_floor("$RMS=-120\n$RMS=-115\n$windows")? == -69.0
+}
+
+test "last meter summary, first video rate, cover art is not a picture" {
+    let report = "   I: -17 LUFS\n Peak: -3 dBFS\n    I:    -16.3 LUFS\n    Peak: -1.5 dBFS\n"
+    let loudness = parse_loudness(report)?
+    assert loudness.integrated == -16.3 && loudness.peak == -1.5
+    let .Err(no_meter) = try parse_loudness("   I: -17 LUFS") else {
+        assert false;
+        return
+    }
+    assert no_meter.message.contains("loudness")
+    let audio = "  Stream #0:0: Audio: pcm_s24le, 48000 Hz, mono"
+    assert !parse_has_picture(audio)
+    let .Err(no_rate) = try parse_frame_rate(audio) else {
+        assert false;
+        return
+    }
+    assert no_rate.message.contains("frame rate")
+    let cover = "  Stream #0:1: Video: mjpeg, 300 tbr (attached pic)"
+    assert !parse_has_picture(cover)
+    let picture = "$cover\n  Stream #0:2: Video: h264, 1280x720, 29.97 fps, 60 tbr\n"
+    assert parse_has_picture(picture)
+    assert parse_frame_rate(picture)? == 29.97
+}
+
+test "publish a complete sibling atomically and discard a failed replacement" {
+    provide { std.sys.MemFs } {
+        let dest = "ian_prepped.mov"
+        let scratch = partial(dest)
+        assert scratch == ".ian_prepped.mov"
+        std.sys.write_text(scratch, "new")?
+        assert !std.sys.Fs.exists(dest)?
+        publish(dest)?
+        assert std.sys.Fs.read_text(dest)? == "new" && std.sys.Fs.list(".")?.len() == 1
+        std.sys.write_text(scratch, "half")?
+        discard(scratch)?
+        assert std.sys.Fs.read_text(dest)? == "new" && std.sys.Fs.list(".")?.len() == 1
+    }
+}
+
+test "pad only for picture and keep PCM where possible" {
+    let ffmpeg = Ffmpeg { exe: "ffmpeg" }
+    assert !ffmpeg.video("ep.mp4", "a.wav", "out.mp4", 0.0, false, "").contains("-af")
+    assert ffmpeg.video("ep.mp4", "a.wav", "out.mp4", 0.1335, false, "").contains("adelay=delays=133.5:all=1")
+    let mov = ffmpeg.video("a.mp4", "a.wav", "b.mov", 0.1, true, "tag")
+    assert mov.contains("pcm_s24le") && mov.contains("adelay=delays=100:all=1,apad")
+    assert mov.contains("comment=tag")
+    let mp4 = ffmpeg.video("a.mp4", "a.wav", "b.mp4", -0.02, false, "")
+    assert mp4.contains("192k") && mp4.contains("atrim=start=0.02,asetpts=PTS-STARTPTS")
+}

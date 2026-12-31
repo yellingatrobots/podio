@@ -1,0 +1,10 @@
+namespace podio.tune
+
+test "step arguments are checked before loading a take" {
+    validate_step("start", .None)?
+    validate_step("start", .Some("muddy"))?
+    validate_step("answer", .Some("first"))?
+    assert (try validate_step("undo", .Some("bad"))).is_err()
+    assert (try validate_step("lever", .None)).is_err()
+    assert file("takes/guest.wav", SESSION) == "takes/.podio/tune/guest/session.json"
+}

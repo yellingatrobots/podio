@@ -1,0 +1,53 @@
+namespace podio.json
+
+// Keep numbers and quoted text separate: a path can itself contain e-7.
+// The two serializers agree on the digits, not on the decimal cutover or
+// the length of the exponent. Reformat only those numbers that differ.
+priv fn numbers(raw: str) -> str {
+    let out = ""
+    let offset = 0u64
+    let copied = 0u64
+    while offset < raw.len() {
+        let first = raw.byte(offset)
+        if first == '"' {
+            offset += 1
+            while raw.byte(offset) != '"' {
+                if raw.byte(offset) == '\\' { offset += 1 }
+                offset += 1
+            }
+            offset += 1
+        } else if std.text.is_ascii_digit(first) || first == '-' {
+            let start = offset
+            while offset < raw.len() {
+                let byte = raw.byte(offset)
+                if !std.text.is_ascii_digit(byte) && byte != '.' && byte != '-' && byte != '+' && byte != 'e' { break }
+                offset += 1
+            }
+            let number = raw[start..offset]
+            let exponent = number.find("e-") ?? number.len()
+            if exponent + 3 == number.len() {
+                out.push(raw[copied..offset - 1])
+                out.push("0")
+                copied = offset - 1
+            } else if number.starts_with("0.0000") || number.starts_with("-0.0000") {
+                let digit = start + (if first == '-' { 7u64 } else { 6u64 })
+                out.push(raw[copied..start])
+                if first == '-' { out.push("-") }
+                out.push(raw[digit..digit + 1])
+                if offset > digit + 1 {
+                    out.push(".");
+                    out.push(raw[digit + 1..offset])
+                }
+                out.push("e-05")
+                copied = offset
+            }
+        } else { offset += 1 }
+    }
+    out.push(raw[copied..raw.len()])
+    out
+}
+
+pub fn pretty<Document: std.Json>(value: Document, indent: u64) -> str fails { std.json.Bad } {
+    let raw = std.json.encode(value).replace("\u{7f}", "\\u007f")
+    std.json.format_pretty_with(numbers(raw), indent: indent, escape_non_ascii: true)?
+}

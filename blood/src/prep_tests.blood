@@ -1,0 +1,16 @@
+namespace podio.prep
+
+test "one file has every model thread; concurrent files split them with at least one apiece" {
+    for total in 1..=8 {
+        assert threads_each(total, 1) == total
+        for files in 1..40 {
+            assert threads_each(total, files) >= 1
+            assert files * threads_each(total, files) <= std.num.max(total, files)
+        }
+    }
+}
+
+test "prep writes PCM in MOV except for WAV sources" {
+    assert output_path("a/take.WAV") == "a/take_prepped.wav"
+    assert output_path("take.mkv") == "take_prepped.mov"
+}

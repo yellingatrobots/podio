@@ -1,0 +1,7 @@
+namespace podio.interact
+
+test "enter picks the suggestion only from the choosing menu" {
+    assert keys("choosing")[0].key == "" && keys("choosing")[0].step == "lever"
+    assert prompt("pair").starts_with("[1] the first is better")
+    for menu in ["pair", "end"] { for key in keys(menu) { assert !key.key.is_empty() } }
+}

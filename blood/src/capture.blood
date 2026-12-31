@@ -1,0 +1,151 @@
+namespace podio.capture
+
+// Prefer OpenAL's ring buffer. The macOS avfoundation input drops samples
+// when its single-slot reader falls behind; do not fall back to it.
+@derive(std.Json)
+pub struct Device { pub index: u64, pub spec: str, pub name: str, pub is_default: bool = false }
+@derive(std.Json)
+pub struct Listing { pub backend: str, pub devices: Vec<Device> }
+
+priv fn pattern(source: str) -> regex.Matcher fails { podio.config.Invalid } {
+    try { regex.Matcher.compile(source, .{})? } catch {
+        regex.Refused { why, .. } => fail podio.config.Invalid { message: why }
+    }
+}
+
+pub fn parse_openal(output: str) -> Vec<Device> fails { podio.config.Invalid } {
+    let device = pattern(r#"^\[[^\]]*\]\s\s+(\S.*?)\s*$"#)?
+    let devices: Vec<Device> = []
+    let listing = false
+    for line in std.text.lines_views(output) {
+        if line.contains("List of OpenAL capture devices") {
+            listing = true;
+            continue
+        }
+        if !listing { continue }
+        let .Some(match_) = device.captures(line) else { break }
+        let spec = match_.text(line, 1) ?? ""
+        devices.push(Device { index: devices.len(), spec: spec.clone(), name: spec.clone() })
+    }
+    if !listing { fail podio.config.Invalid { message: "ffmpeg printed no OpenAL listing:\n\n${output.trim()}" } }
+    devices
+}
+
+pub fn parse_sources(output: str) -> Vec<Device> fails { podio.config.Invalid } {
+    if output.contains("Cannot list sources") { fail podio.config.Invalid { message: output.trim().clone() } }
+    let source = pattern(r#"^([* ]) (\S+) \[(.*)\] \(([^)]*)\)\s*$"#)?
+    let devices: Vec<Device> = []
+    for line in std.text.lines_views(output) {
+        let .Some(captures) = source.captures(line) else { continue }
+        let media = captures.text(line, 4) ?? ""
+        if !media.split(", ").contains("audio") { continue }
+        let spec = captures.text(line, 2) ?? ""
+        let desc = captures.text(line, 3) ?? ""
+        devices.push(Device { index: devices.len(), spec: spec.clone(),
+            name: if desc.is_empty() { spec.clone() } else { desc.clone() },
+            is_default: captures.text(line, 1) == .Some("*") })
+    }
+    devices
+}
+
+pub fn backends(platform: str, output: str) -> Vec<str> fails { podio.config.Invalid } {
+    let known: Vec<str> = if platform.starts_with("darwin") { ["openal"] }
+    else if platform.starts_with("linux") { ["openal", "pulse", "alsa"] }
+    else {
+        let system = podio.text.repr(platform)
+        fail podio.config.Invalid {
+            message: "podio does not know how to record on $system; it records through darwin, linux"
+        }
+    }
+    let backend = pattern(r#"^ D[E ] (\S+)\s"#)?
+    let available: Vec<str> = []
+    for line in std.text.lines_views(output) {
+        if backend.captures(line) is .Some(captures) { available.push((captures.text(line, 1) ?? "").clone()) }
+    }
+    let usable = [name.clone() for name in known if available.contains(name)]
+    if usable.is_empty() {
+        let missing = std.text.join(known, " or ")
+        let message = "this ffmpeg cannot record on ${podio.text.repr(platform)}: it was built without $missing."
+        message.push(" podio needs an ffmpeg with OpenAL — check `ffmpeg -devices`.")
+        fail podio.config.Invalid { message }
+    }
+    usable
+}
+
+pub fn list_command(ffmpeg: podio.ffmpeg.Ffmpeg, backend: str) -> Vec<str> {
+    if backend == "openal" { [ffmpeg.exe.clone(), "-hide_banner", "-f", "openal", "-list_devices", "true", "-i", ""] }
+    else { [ffmpeg.exe.clone(), "-hide_banner", "-sources", backend.clone()] }
+}
+
+pub fn enumerate(backends: Vec<str>, probe: | str | -> str from {} fails E) -> Listing fails { podio.config.Invalid,
+    E } {
+    let refusals: Vec<str> = []
+    for backend in backends {
+        let output = probe(backend)?
+        let devices = try {
+            if backend == "openal" { parse_openal(output)? } else { parse_sources(output)? }
+        } catch {
+            podio.config.Invalid { message } => {
+                refusals.push("$backend: $message");
+                continue
+            }
+        }
+        if !devices.is_empty() { return Listing { backend: backend.clone(), devices } }
+        refusals.push("$backend: listed no capture devices")
+    }
+    fail podio.config.Invalid {
+        message: "found nothing to record from. Each way in was asked:\n  ${std.text.join(refusals, "\n  ")}" }
+}
+
+pub fn discover(ffmpeg: podio.ffmpeg.Ffmpeg) -> Listing needs { std.sys.Process }
+    fails { podio.config.Invalid, podio.ffmpeg.Failed, std.sys.IoError } {
+    let platform = match std.os.target() {
+        .MacOs => "darwin",
+        .Linux => "linux",
+        .Windows => "win32",
+        .Wasm => "wasm"
+    }
+    let installed = podio.ffmpeg.probe([ffmpeg.exe.clone(), "-hide_banner", "-devices"])?
+    enumerate(backends(platform, installed)?) { backend => podio.ffmpeg.probe(list_command(ffmpeg, backend))? }?
+}
+
+pub fn Listing.resolve(list: Listing, chosen: Option<str>) -> str fails { podio.config.Invalid } {
+    let .Some(name) = chosen else { return if list.backend == "openal" { "" } else { "default" } }
+    if name.is_empty() { return "" }
+    for position in 0..name.len() { if !std.text.is_ascii_digit(name.byte(position)) { return name.clone() } }
+    let start = 0u64
+    while start + 1 < name.len() && name.byte(start) == '0' { start += 1 }
+    let index = name[start..name.len()]
+    for device in list.devices { if "${device.index}" == index { return device.spec.clone() } }
+    fail podio.config.Invalid { message: "there is no device $index; `podio devices` lists what there is" }
+}
+
+// The child receives terminal SIGINT directly. Let it finish closing the
+// recording; an interrupt is a request to stop, not an encoder failure.
+pub fn record(args: Vec<str>) -> i32 needs { std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError, podio.ffmpeg.Failed } {
+    let watcher = std.sys.Signals.open([.Int])?
+    let status = try {
+        let code = podio.ffmpeg.attach(args)?
+        if std.sys.Signals.try_recv(watcher)?.is_some() { 0i32 } else { code }
+    } catch {
+        error => {
+            std.sys.Signals.close(move watcher)?;
+            fail error
+        }
+    }
+    std.sys.Signals.close(move watcher)?
+    status
+}
+
+pub fn record_command(ffmpeg: podio.ffmpeg.Ffmpeg, backend: str, device: str, destination: str,
+    overwrite: bool) -> Vec<str> {
+    let args: Vec<str> = [ffmpeg.exe.clone(), "-hide_banner"]
+    if overwrite { args.push("-y") }
+    args.append_move(["-f", backend.clone()])
+    let rate = "${podio.ffmpeg.WORKING_RATE}"
+    if backend == "openal" { args.append_move(["-channels", "1", "-sample_rate", rate.clone(), "-sample_size", "16"]) }
+    args.append_move(["-i", device.clone(), "-ac", "1", "-ar", rate, "-c:a", "pcm_s24le",
+        podio.path.clean(destination)])
+    args
+}

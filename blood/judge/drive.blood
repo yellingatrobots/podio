@@ -1,0 +1,17 @@
+namespace podio.judge
+
+priv fn drive(args: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio,
+    std.tasks.Tasks, podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed } {
+    let media = args[1]
+    let rigs = podio.rigs.Rigs { directories: ["data/rigs"] }
+    let opts = podio.tune.Options { rigs, models: "out", data: "data", play: false }
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    if args.len() == 2 {
+        podio.interact.interact(ffmpeg, media, opts)?;
+        return
+    }
+    let value: Option<str> = if args.len() == 4 { .Some(args[3].clone()) } else { .None }
+    let outcome = podio.tune.step(ffmpeg, media, opts, args[2], value)?
+    std.sys.Stdio.write_out("${outcome.json()?}\n")?
+}

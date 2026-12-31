@@ -7,10 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from podio import ffmpeg
-from podio.clean import measure_chain
-from podio.cli import main
-from podio.config import Censor, Take
+from blood.judge.blackbox import main
+from blood.judge.probes import measure as loudness_of
+from blood.judge.probes import run
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
@@ -40,14 +39,6 @@ def make_take(path: Path):
         ],
         check=True,
     )
-
-
-def loudness_of(path: Path) -> tuple[float, float]:
-    output = ffmpeg.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
-         "-af", "ebur128=peak=true", "-f", "null", "-"]
-    )
-    return ffmpeg.parse_loudness(output)
 
 
 @pytest.fixture
@@ -95,7 +86,7 @@ ROOM = f"{10 ** (-62 / 20):.6f}*sin(2*PI*1000*t)"
 TALK = "0.1*sin(2*PI*220*t)*lt(mod(t,2),1.6)"
 
 
-def floor_of(path: Path, expression: str) -> float:
+def floor_of(path: Path, expression: str, capsys) -> float:
     """The noise floor podio measures for 20 s of `expression`."""
     subprocess.run(
         [
@@ -107,14 +98,14 @@ def floor_of(path: Path, expression: str) -> float:
         ],
         check=True,
     )
-    measured, _ = measure_chain(Take(path.stem, path, [], Censor()), Path(""))
-    return measured.floor_db
+    assert main(["debug", "clean", str(path), "--dry-run"]) == 0
+    return float(capsys.readouterr().err.split("floor", 1)[1].split()[0])
 
 
-def test_the_floor_of_a_take_that_talks_most_of_the_time_is_the_room(tmp_path):
+def test_the_floor_of_a_take_that_talks_most_of_the_time_is_the_room(tmp_path, capsys):
     """A person who talks most of the time leaves short pauses and no whole
     second of quiet. The floor is the room in the pauses, not the voice."""
-    floor = floor_of(tmp_path / "josh.wav", f"{TALK}+{ROOM}")
+    floor = floor_of(tmp_path / "josh.wav", f"{TALK}+{ROOM}", capsys)
     assert floor == pytest.approx(ROOM_DB, abs=1.0)
 
 
@@ -163,7 +154,7 @@ def frames_of(path: Path) -> int:
 
 
 def max_volume_of_head(path: Path, seconds: float) -> float:
-    output = ffmpeg.run(
+    output = run(
         ["ffmpeg", "-hide_banner", "-nostats", "-t", str(seconds), "-i", str(path),
          "-af", "volumedetect", "-f", "null", "-"]
     )
@@ -222,27 +213,19 @@ def test_mux_names_its_output_after_the_source_when_not_told(tmp_path):
     assert (tmp_path / "episode_muxed.mov").exists()
 
 
-class OneWordTranscriber:
-    """Hears one word to bleep, from 1.0 s to 1.5 s."""
-
-    def __init__(self, **_options):
-        pass
-
-    def transcribe(self, audio_path: str):
-        from podio.manifest import Word
-        return [Word(text="Damn!", start=1.0, end=1.5, confidence=0.9)]
+HEARD = json.dumps([dict(text="Damn!", start=1.0, end=1.5, confidence=0.9, chars=[])])
 
 
 @pytest.fixture
 def one_word(monkeypatch, tmp_path):
-    monkeypatch.setattr("podio.cli.WhisperXTranscriber", OneWordTranscriber)
+    monkeypatch.setenv("PODIO_TEST_WORDS", HEARD)
     words = tmp_path / "words.toml"
     words.write_text('terms = ["damn"]\n')
     return ["--wordlist", str(words)]
 
 
 def max_volume_between(path: Path, start: float, end: float) -> float:
-    output = ffmpeg.run(
+    output = run(
         ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
          "-af", f"atrim={start}:{end},volumedetect", "-f", "null", "-"]
     )
@@ -297,13 +280,9 @@ def test_censor_never_writes_over_its_source(tmp_path, one_word, capsys):
 
 
 def test_censor_refuses_a_bad_wordlist_before_it_transcribes(
-    tmp_path, monkeypatch, capsys
+    tmp_path, capsys
 ):
-    class NoTranscriber:
-        def __init__(self, **_options):
-            raise AssertionError("transcribed before the wordlist was read")
-
-    monkeypatch.setattr("podio.cli.WhisperXTranscriber", NoTranscriber)
+    # With no PODIO_TEST_WORDS any model request fails the test.
     make_take(tmp_path / "alex.wav")
     (tmp_path / "words.toml").write_text('term = ["damn"]\n')
 
@@ -313,16 +292,8 @@ def test_censor_refuses_a_bad_wordlist_before_it_transcribes(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav", "words.toml"]
 
 
-def fails_after_writing(monkeypatch, target: str, path_argument: int):
-    """Replace `target` with a writer that leaves part of its output, then fails."""
-    def partial(*args, **_kwargs):
-        Path(args[path_argument]).write_bytes(b"part of a file")
-        raise RuntimeError("ffmpeg stopped")
-    monkeypatch.setattr(target, partial)
-
-
 def test_debug_clean_that_fails_leaves_no_file(episode, monkeypatch):
-    fails_after_writing(monkeypatch, "podio.clean.level", 2)
+    monkeypatch.setenv("PODIO_TEST_PARTIAL", "1")
     assert clean(episode) == 1
     assert sorted(p.name for p in episode.iterdir()) == ["alex.wav", "rigs"]
 
@@ -330,7 +301,7 @@ def test_debug_clean_that_fails_leaves_no_file(episode, monkeypatch):
 def test_debug_bleep_that_fails_leaves_no_file(tmp_path, monkeypatch):
     make_take(tmp_path / "alex.wav")
     (tmp_path / "m.json").write_text('{"spans": []}')
-    fails_after_writing(monkeypatch, "podio.cli.render_file", 2)
+    monkeypatch.setenv("PODIO_TEST_PARTIAL", "1")
     assert main(["debug", "bleep", str(tmp_path / "alex.wav"), str(tmp_path / "m.json"),
                  "--out", str(tmp_path / "out.wav")]) == 1
     assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav", "m.json"]
@@ -338,7 +309,7 @@ def test_debug_bleep_that_fails_leaves_no_file(tmp_path, monkeypatch):
 
 def test_debug_normalize_that_fails_leaves_no_file(tmp_path, monkeypatch):
     make_take(tmp_path / "alex.wav")
-    fails_after_writing(monkeypatch, "podio.ffmpeg.normalize", 1)
+    monkeypatch.setenv("PODIO_TEST_PARTIAL", "1")
     assert main(["debug", "normalize", str(tmp_path / "alex.wav"),
                  "--out", str(tmp_path / "out.wav")]) == 1
     assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav"]
@@ -346,14 +317,13 @@ def test_debug_normalize_that_fails_leaves_no_file(tmp_path, monkeypatch):
 
 def test_debug_detect_writes_both_files_or_neither(tmp_path, monkeypatch):
     make_take(tmp_path / "alex.wav")
-    monkeypatch.setattr("podio.cli.WhisperXTranscriber", OneWordTranscriber)
-
-    def broken(_self, indent=2):
-        raise ValueError("no transcript")
-    monkeypatch.setattr("podio.manifest.Transcript.to_json", broken)
-
+    monkeypatch.setenv("PODIO_TEST_WORDS", HEARD)
+    # Block the second file at publication; the first must still not appear.
+    blocker = tmp_path / "alex_transcript.json"
+    blocker.mkdir()
     assert main(["debug", "detect", str(tmp_path / "alex.wav"),
                  "--out", str(tmp_path / "alex_manifest.json")]) == 1
+    blocker.rmdir()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["alex.wav"]
 
 

@@ -66,6 +66,7 @@ also writes the chain as a rig for the subsequent episodes. Refer to the
 |---|---|
 | [User guide](docs/guide.md) | How to use podio: the steps, the configuration, all the stages, and all the commands. |
 | [CONTEXT.md](CONTEXT.md) | The words of this project and their exact meanings. |
+| [PORT.md](PORT.md) | Test coverage, the Python reference and verification gaps. |
 | [docs/adr/](docs/adr) | The records of the design decisions. |
 
 To start immediately:
@@ -76,33 +77,37 @@ nix run github:yellingatrobots/podio -- --version
 
 ## Environment
 
-`uv.lock` sets the version of each Python package. uv installs from it, and
-the flake builds from it (with uv2nix), thus the two environments have the
-same packages. Nix supplies only the interpreter, ffmpeg, and the tools.
-Refer to [ADR 0004](docs/adr/0004-uv-lock-is-the-dependency-source.md).
+Nix builds `podio` 0.9.0 from `blood/` with Blood 0.0.26. At runtime, only
+detection starts Python. `blood/hear.py` gets a mono recording at 16 kHz and
+gives podio the words and their times. Refer to
+[ADR 0008](docs/adr/0008-blood-and-the-speech-models.md).
+
+`blood/package.lock` sets the Blood packages. `uv.lock` sets the Python
+packages for the models and pytest. Refer to
+[ADR 0004](docs/adr/0004-uv-lock-is-the-dependency-source.md).
 
 ```sh
-nix develop            # ffmpeg, just, uv, ruff, python and the dependencies
-just                   # shows the tasks
-just test              # does the tests
-just lint              # examines the source with ruff
-nix flake check        # the tests, ruff, and the installed program
+nix develop            # Blood, podio, ffmpeg, just, Python, uv and ruff
+just                   # show the tasks
+just build             # build blood/out/podio from the working tree
+just test              # run Blood tests and pytest against the working tree
+just judge             # run all generated comparisons and pytest
+just lint              # examine the Blood and Python source
+nix flake check        # test the installed program and run the quick judges
 ```
 
-In the shell, `podio` is an editable installation of `src/`, thus `podio`
-operates the working tree. Your changes are immediately in operation:
+In the shell, `podio` is the Nix build. After a change to the source, use
+`just build` and `blood/out/podio --help` to test the change. To test the
+installed program from the directory of an episode, use `nix run /path/to/podio`.
 
-```sh
-podio --help
-nix develop ~/tech/podio -c podio prep foz.mp4   # from a directory of an episode
-```
+`nix develop -c just judge` compares Blood with the Python program at
+`a16e909`. The flake pins that source and uses its own dependency lock. It is
+not part of the installed command. The tests use known words in place of the
+speech models. They do not record or play sound.
 
-To add a dependency, do `uv add NAME` in the shell. uv changes `pyproject.toml`
-and `uv.lock`, and direnv builds the shell again. If a Linux build then stops
-because a `.so` library is not there, add the library to `fixups` in `flake.nix`.
-
-The justfile has only the tasks of the repository (`test`, `lint`, `install`,
-`censor`). Its recipes operate in the repository. For an episode, use `podio`.
+`just test` builds both `blood/out/podio` and the separate `blood/out/judge`
+probe. After that, run one suite with `python -m pytest -q tests/test_prep.py`.
+Set `PODIO_BINARY` to test a different build of the command.
 
 `nix run` needs no clone, and the directory of the episode is independent of
 the flake:
@@ -120,15 +125,15 @@ machine with no such configuration, `just install` does `nix profile install .`.
 Do not use `just install` where the home-manager module supplies podio. The
 copy in the profile hides the other copy on the `PATH`.
 
-`$PODIO_FFMPEG` is in the build, thus podio always finds the correct ffmpeg. A
-directory of an episode is outside the development shell, and the `ffmpeg` on
-that `PATH` is the ffmpeg of the machine. WhisperX also uses the ffmpeg of
-`$PODIO_FFMPEG`. If the file of `$PODIO_FFMPEG` is not there, podio uses the
-ffmpeg on the `PATH` and tells you.
+The Nix build sets the paths of ffmpeg (`PODIO_FFMPEG`), the Python
+interpreter (`PODIO_PYTHON`) and the program for the speech models
+(`PODIO_HEAR`). It does not need these programs on the `PATH`. If you set
+one of these variables, podio uses your value. If the file of `PODIO_FFMPEG`
+is not there, podio uses the ffmpeg on the `PATH` and tells you.
 
 ### Why the tests use one exact ffmpeg
 
-podio reads the loudness and the window levels from the stderr text of ffmpeg.
+podio reads the loudness from ffmpeg's stderr and the window levels from stdout.
 A new format of that text can stop the parser. The version is not frozen: it
 follows the nixpkgs input. But `tests/test_end_to_end.py` operates against that
 exact binary during `nix flake check`. A change in the output of ffmpeg thus
@@ -165,39 +170,40 @@ no sound hardware.
 
 ### Without nix
 
-uv uses the same `uv.lock` as nix, thus the packages are the same:
+Install Blood 0.0.26, Clang, git, uv and ffmpeg with the OpenAL capture
+device. In the directory of the source, use these commands:
 
 ```sh
-uv sync                # makes .venv from uv.lock
-uv run podio --help
-uv run pytest -q
-uv tool install .      # puts podio on the PATH
+uv sync --locked --no-dev
+export PODIO_PYTHON="$PWD/.venv/bin/python"
+(cd blood && mkdir -p out && blood build podio.main --release -o out/podio)
+export PATH="$PWD/blood/out:$PATH"
+podio --help
 ```
 
-uv cannot supply ffmpeg. Install an ffmpeg with the OpenAL capture device, or
-set `PODIO_FFMPEG` to the path of one. The lock has three platforms: macOS on
-Apple silicon, and Linux on aarch64 and x86_64. On Linux, torch is the CPU-only
-build, thus `--asr-device cuda` does not operate.
+Keep the program in `blood/out`. It finds `blood/hear.py` and the files in
+`blood/data/` from that location. The Python project is an environment for
+the models, not an installable `podio` command.
 
-There is one environment and one interpreter (Python 3.12, in
-`.python-version`). WhisperX is a necessary
-dependency (approximately 1.1 GB, mostly torch), because the censor function is
-part of the pass. The first detection downloads the model data, approximately
+The lock has three platforms: macOS on Apple silicon, and Linux on aarch64 and
+x86_64. On Linux, torch is the CPU-only build, thus `--asr-device cuda` does
+not operate. WhisperX uses Python 3.12 and needs approximately 1.1 GB, mostly
+torch. The first detection downloads the model data, approximately
 500 MB: 141 MB for the default `base.en` and 361 MB for the alignment model.
 Subsequent detections do not use the network.
 
 ## Design notes
 
-- **One owner of ffmpeg.** `ffmpeg.py` is the only module that starts an
-  external process. It uses files and command lines. The other modules use
-  samples and values.
-- **The ASR is injected.** `detect.transcribe_and_detect` depends on the
-  `Transcriber` protocol, not on WhisperX. podio imports WhisperX only when it
-  is necessary, thus the core and its tests operate without torch.
-- **A pure core.** Normalization (`text.py`), the match of the words
-  (`wordlist.py`), the adjustment of the spans (`adjust.py`), the levels
-  (`levels.py`), and the tone (`bleep.bleep_pcm`) are pure functions. Their
-  tests do not use audio or a model.
+- **One decoder.** `ffmpeg.blood` specifies the commands. For the speech
+  models, podio uses the same ffmpeg to make a temporary 16-bit WAV file.
+  `hear.py` reads the samples directly. It does not decode the take again.
+- **A separate process for the models.** `transcribe.blood` starts Python
+  only for detection. It reads the words and the times of the letters from
+  JSON. Blood finds the spans and makes the tones.
+- **A pure core.** Normalization (`text.blood`), the match of the words
+  (`wordlist.blood`), the adjustment of the spans (`adjust.blood`), the levels
+  (`levels.blood`), and the tone (`bleep.blood`) are pure functions. Their
+  tests do not use a recording or a model.
 - **A stem gets the tone on its letters only.** A term is a full word, and
   the tone goes on the full word. A stem is a part of a word, and the tone
   goes only on the letters of the stem: "shitbird" becomes a tone and then
@@ -212,10 +218,10 @@ Subsequent detections do not use the network.
 - **One gain change and a limiter.** podio brings each take, and the master,
   to -16 LUFS with one constant gain and a true-peak limiter. It does not use `loudnorm` —
   refer to [ADR 0002](docs/adr/0002-static-gain-match-instead-of-loudnorm.md).
-- **One file, one process.** `prep` examines all the files before it starts.
-  Then each file goes through its own process, and a failure of one file does
-  not stop the other files. The intermediate files are in a temporary
-  directory.
+- **One task for each take.** `prep` examines all the files before it starts.
+  A failure of one take does not stop the others. `--jobs` sets how many
+  tasks can operate at the same time. Each task has its own directory for
+  the intermediate files.
 - **All the settings are examined first.** Before `prep` starts, it reads the
   rig, the `audio.toml` and the word list of each file, and it makes each
   stage. An unknown key, a value that ffmpeg does not accept, or an RNNoise
@@ -226,22 +232,22 @@ Subsequent detections do not use the network.
   rigs in one location for all its episodes. `--rigs` gives a list of one
   directory. The file `config.toml` in `$XDG_CONFIG_HOME/podio` names the
   directory of the user. Refer to the guide, section 5.
-- **A session of `podio tune` is a list of events.** `session.py` holds what
+- **A session of `podio tune` is a list of events.** `session.blood` holds what
   the person hears, the levers that they select, and their answers. It
   calculates the chain and the subsequent comparison from that list each
   time. Thus `undo` removes the last event, and a session that stopped
-  continues from its file. The keys (`interact.py`) and the steps for an
-  agent use the same functions of `tune.py`.
-- **The levers and the words are tables.** `levers.py` has one entry for each
-  lever, with its range and the setting that it changes, and one entry for
-  each word that a person uses for a problem. The guide for the agent and the
-  help text read these tables.
-- **A comparison has one difference.** `pairs.py` puts one part of the take
+  continues from its file. The keys (`interact.blood`) and the steps for an
+  agent use the same functions of `tune.blood`.
+- **The levers and the words are tables.** `levers.blood` has one entry for
+  each lever, with its range and the setting that it changes, and one entry
+  for each word that a person uses for a problem. The guide for the agent
+  reads these tables.
+- **A comparison has one difference.** `pairs.blood` puts one part of the take
   through two chains that are different in one lever. One constant gain
   brings each version to the same loudness, and there is no limiter. The
   order of the two versions is random, and podio does not show it before the
   answer.
-- **Only the lines of one take change.** `episode.py` replaces the tables of
+- **Only the lines of one take change.** `episode.blood` replaces the tables of
   one take in `audio.toml` and keeps all the other bytes. Then it reads the new
   text. If the new text does not have the same contents as the old text for
   all the other tables, podio writes nothing.
@@ -252,8 +258,10 @@ Subsequent detections do not use the network.
 - **The audio stays in the pipe.** The tone step sends the take from one
   ffmpeg process to a second one in small blocks. podio does not hold a full
   take in memory, and the number of channels does not change.
-- **The version is in one file.** `src/podio/__init__.py` holds `__version__`,
-  and hatchling and `flake.nix` read it from there.
+- **The version.** The command and the Nix package use the value in
+  `blood/src/version.blood`. The judges check the release number in the
+  command output and prep comments against `pyproject.toml`, and check the
+  reference's own release number separately.
 
 ## Example — episode 16
 

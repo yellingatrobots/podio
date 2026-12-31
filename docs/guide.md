@@ -47,16 +47,12 @@ the directory of the source:
 nix profile install .
 ```
 
-Without nix, use uv in the directory of the source:
+The Nix package includes the Blood command, ffmpeg and the Python environment
+for the speech models. You do not have to install Python or ffmpeg separately.
+Only detection starts Python. For example, `podio prep --no-bleep` does not.
+Without nix, follow the steps in the [README](../README.md#without-nix).
 
-```sh
-uv tool install .
-```
-
-This installation does not include ffmpeg. Install ffmpeg with the OpenAL
-capture device, or set `PODIO_FFMPEG` to the path of an ffmpeg.
-
-The model data of WhisperX is necessary. The first detection downloads
+Only detection needs the model data of WhisperX. The first detection downloads
 approximately 500 MB: 141 MB for the transcription model `base.en` and 361 MB
 for the alignment model. Subsequent detections do not use the network.
 
@@ -64,6 +60,7 @@ To show the version, use this command:
 
 ```sh
 podio --version
+# podio 0.9.0
 ```
 
 ## 3. Prepare an episode
@@ -227,8 +224,8 @@ To make a rig manually:
 1. Make the directory `~/.config/podio/rigs`. This is the directory of your
    rigs.
 2. Copy the included rig `default.toml` into it. Use the name of the speaker,
-   for example `alex.toml`. The included rigs are in `src/podio/data/rigs/` in
-   the source.
+   for example `alex.toml`. The included rigs are in `blood/data/rigs/` in
+   the source and `share/podio/rigs/` in the package.
 3. Change the values. Refer to section 6 for each stage.
 
 podio looks for a rig in the directory of your rigs first, and then in the
@@ -500,7 +497,8 @@ To correct a manifest, do these steps:
 
 ### The word list
 
-The included word list is `src/podio/data/wordlist.toml`. It has three keys:
+The included word list is `blood/data/wordlist.toml` in the source and
+`share/podio/wordlist.toml` in the package. It has three keys:
 
 | Key         | Contents                                                              |
 | ----------- | --------------------------------------------------------------------- |

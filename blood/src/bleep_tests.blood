@@ -1,0 +1,118 @@
+namespace podio.bleep
+
+priv fn stereo() -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    for _ in 0..8000 {
+        raw.push_u32_le(8000000)
+        raw.push_u32_le((-7i32).to_u32())
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+test "interleaved 32-bit take, phase restart, amplitude and clamp" {
+    provide { podio.levels.Libm } {
+        let input = stereo()
+        let splice_plan = plan([Bounds { start: 0.25, end: 0.75 }], 8000, 2, TONE_HZ, 3000000000, 0.0)
+        let out = bleep_pcm(input, splice_plan)
+        assert out.len() == input.len()
+        for frame in 0u64..8000 {
+            let left = std.bytes.load_i32_le(out, frame * 8)
+            let right = std.bytes.load_i32_le(out, frame * 8 + 4)
+            if frame < 2000 || frame >= 6000 { assert left == 8000000 && right == -7 }
+            else { assert left == right }
+        }
+        assert std.bytes.load_i32_le(out, 2000 * 8) == 0
+        assert std.bytes.load_i32_le(out, 2002 * 8) == 2147483647
+        assert std.bytes.load_i32_le(out, 2006 * 8) == -2147483648
+    }
+}
+
+test "the fade leaves each edge intact and never takes more than half" {
+    provide { podio.levels.Libm } {
+        let splice_plan = plan([Bounds { start: 0.5, end: 0.5025 }], 8000, 2, TONE_HZ, 10000, 1.0)
+        let out = bleep_pcm(stereo(), splice_plan)
+        assert std.bytes.load_i32_le(out, 4000 * 8) == 8000000
+        assert std.bytes.load_i32_le(out, 4019 * 8) == 8000000
+        assert std.bytes.load_i32_le(out, 4005 * 8) < 4010000
+    }
+}
+
+test "chunk edges cannot alter the fade or phase"(seed: u64) {
+    provide { podio.levels.Libm } {
+        let spans: Vec<Bounds> = [Bounds { start: -0.02, end: 0.4 }, Bounds { start: 0.65, end: 1.05 }]
+        let splice_plan = plan(spans, 8000, 2, 1145.6, 12345678, FADE_SECONDS)
+        let chunks = stereo()
+        let whole = bleep_pcm(chunks, splice_plan)
+        let cut = (seed * 997 + 17) % 8000
+        splice_plan.splice(mut chunks.slice_mut(0, cut * 8), 0)
+        splice_plan.splice(mut chunks.slice_mut(cut * 8, 64000), cut)
+        assert chunks == whole
+    }
+}
+
+test "the 1 kHz tone has the requested amplitude; both fades cross at half level without a jump" {
+    provide { podio.levels.Libm } {
+        let input = std.bytes.Bytes.new()
+        for _ in 0..8000 { input.push_u32_le(8000000) }
+        let bounds: Vec<Bounds> = [Bounds { start: 0.25, end: 0.75 }]
+        let splice_plan = plan(bounds, 8000, 1, TONE_HZ, 10000, 0.0)
+        let plain = bleep_pcm(input.view_of().to_vec(), splice_plan)
+        assert plain.len() == 8000 * 4 && std.bytes.load_i32_le(plain, 2000 * 4) == 0
+        assert std.bytes.load_i32_le(plain, 2002 * 4) == 10000 && std.bytes.load_i32_le(plain, 2006 * 4) == -10000
+        let fade = plan(bounds, 8000, 1, TONE_HZ, 10000, FADE_SECONDS)
+        let out = bleep_pcm(input.view_of().to_vec(), fade)
+        for frame in [2000u64, 5999] { assert std.bytes.load_i32_le(out, frame * 4) == 8000000 }
+        for frame in [2020u64, 5979] {
+            assert (std.bytes.load_i32_le(out, frame * 4).to_f64() - 4000000.0).abs() <= 10000.0
+        }
+        let peak = 0.0f64
+        let previous = 8000000.0f64
+        for frame in 2000..6000 {
+            let level = std.bytes.load_i32_le(out, frame * 4).to_f64()
+            assert (level - previous).abs() < 8000000.0 / 40.0 + 20000.0
+            assert std.bytes.load_i32_le(plain, frame * 4).to_f64().abs() <= 10000.0
+            if frame >= 2040 && frame < 5960 { peak = std.f64.max(peak, level.abs()) }
+            previous = level
+        }
+        assert peak == 10000.0
+    }
+}
+
+test "arbitrary frame-aligned chunks including untouched stretches equal the whole take" {
+    provide { podio.levels.Libm } {
+        let tape = std.tape.fresh(20261203)
+        for _ in 0..60 {
+            let frames = tape.pick(899) + 1
+            let channels = tape.pick(2) + 1
+            let rates = [100u64, 441, 1000]
+            let rate = rates[tape.pick(3)]
+            let width = 4 * channels
+            let raw = std.bytes.Bytes.new()
+            for _ in 0..frames * channels { raw.push_u32_le(tape.int_span(-8388608, 8388607).to_u32()) }
+            let data = std.bytes.Bytes.into_vec(move raw)
+            let spans: Vec<Bounds> = []
+            for _ in 0..tape.pick(5) {
+                let span_start = tape.pick(frames + rate / 2).to_f64() / rate.to_f64() - 0.5
+                spans.push(Bounds { start: span_start, end: span_start + tape.pick(3001).to_f64() / 1000.0 })
+            }
+            let fades = [0.0f64, 0.005, 0.2]
+            let splice_plan = plan(spans, rate, channels, 37.0, tape.int_span(1, 2147483647), fades[tape.pick(3)])
+            let whole = bleep_pcm(data, splice_plan)
+            let cuts: Vec<u64> = [frames]
+            for _ in 0..tape.pick(6) { cuts.push(tape.pick(frames)) }
+            cuts.sort()
+            let start = 0u64
+            for end in cuts {
+                if start < end { splice_plan.splice(mut data.slice_mut(start * width, end * width), start) }
+                start = end
+            }
+            assert data == whole
+        }
+    }
+}
+
+test "read hand-edited times and reject nonpositive spans" {
+    let spans = parse_spans("edits", r#"{"spans":[{"start":"0.2","end":1}]}"#)?
+    assert spans[0].start == 0.2 && spans[0].end == 1.0
+    assert (try parse_spans("edits", r#"{"spans":[{"start":2,"end":2}]}"#)).is_err()
+}

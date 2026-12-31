@@ -1,0 +1,84 @@
+namespace podio.clean
+
+pub struct Result {
+    pub take: podio.config.Take
+    pub chain: str
+    pub measured: podio.levels.Measured
+    pub leveled: podio.deliver.Leveled
+    pub output: str
+}
+
+pub fn label(name: str) -> str {
+    let out = name.clone()
+    for _ in std.text.char_count(name)..6 { out.push(" ") }
+    out
+}
+
+pub fn fixed(value: f64, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, std.text.fmt_f64_fixed_ties_even(value, 1), width, std.text.Char(32))
+    out
+}
+
+pub fn signed(value: f64) -> str {
+    let formatted = fixed(value, 0)
+    if formatted.starts_with("-") { formatted } else { "+$formatted" }
+}
+
+pub fn measure_chain(ffmpeg: podio.ffmpeg.Ffmpeg, take: podio.config.Take, models: str) -> (podio.levels.Measured, str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, podio.levels.Libm }
+    fails { std.sys.IoError, podio.ffmpeg.Failed, podio.config.Invalid } {
+    let floor = podio.ffmpeg.parse_noise_floor(podio.ffmpeg.run_stdout(ffmpeg.analyse(take.source))?)?
+    let measured = podio.levels.Measured { floor_db: floor }
+    std.sys.Stdio.eprintln("${label(take.name)} floor ${fixed(floor, 7)} dB  ${podio.ffmpeg.WORKING_RATE} Hz")
+    let chain = podio.stages.build_chain(take.chain, measured, models)?
+    (measured, chain)
+}
+
+pub fn process(ffmpeg: podio.ffmpeg.Ffmpeg, take: podio.config.Take, models: str, work: str, output: str) -> Result
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, podio.levels.Libm }
+    fails { std.sys.IoError, podio.ffmpeg.Failed, podio.config.Invalid } {
+    let (measured, chain) = measure_chain(ffmpeg, take, models)?
+    let working = podio.path.join(work, "${take.name}_chain.wav")
+    let input = podio.ffmpeg.parse_loudness(podio.ffmpeg.run(ffmpeg.render(take.source, chain, working))?)?
+    measured.integrated_lufs = .Some(input.integrated)
+    measured.true_peak_db = .Some(input.peak)
+    let leveled = podio.deliver.level(ffmpeg, working, input, output)?
+    let out = leveled.rendered
+    let name = label(take.name)
+    let before = "I ${fixed(input.integrated, 6)} LUFS  TP ${fixed(input.peak, 5)} dB"
+    let after = "I ${fixed(out.integrated, 6)} LUFS  TP ${fixed(out.peak, 5)} dB"
+    std.sys.Stdio.eprintln("$name chain $before  gain ${signed(leveled.gain_db)} dB  ->  $after")
+    if !leveled.settled { std.sys.Stdio.eprintln("$name WARN  ${podio.deliver.unsettled(leveled)}") }
+    Result { take: take.clone(), chain, measured, leveled, output: output.clone() }
+}
+
+pub fn write_sidecar(path: str, results: Vec<Result>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let out = "# written by podio at ${podio.manifest.timestamp()}\n# a record of one run; never read back as input\n"
+    out.push("target_lufs = ${podio.text.float_repr(podio.levels.TARGET_LUFS)}\n")
+    out.push("true_peak_limit_db = ${podio.text.float_repr(podio.levels.TRUE_PEAK_LIMIT_DB)}\n")
+    out.push("working_rate_hz = ${podio.ffmpeg.WORKING_RATE}\n")
+    for result in results {
+        let .Some(lufs) = result.measured.integrated_lufs else {
+            assert false;
+            return
+        }
+        let .Some(peak) = result.measured.true_peak_db else {
+            assert false;
+            return
+        }
+        out.push("\n[${result.take.name}]\n")
+        out.push("source = \"${podio.path.file(result.take.source)}\"\n")
+        out.push("output = \"${podio.path.file(result.output)}\"\n")
+        out.push("chain = \"${result.chain}\"\n")
+        out.push("noise_floor_db = ${std.text.fmt_f64_fixed_ties_even(result.measured.floor_db, 2)}\n")
+        out.push("integrated_lufs = ${podio.text.float_repr(lufs)}\n")
+        out.push("true_peak_db = ${podio.text.float_repr(peak)}\n")
+        out.push("gain_db = ${std.text.fmt_f64_fixed_ties_even(result.leveled.gain_db, 2)}\n")
+        out.push("leveling_settled = ${result.leveled.settled}\n")
+        out.push("audio_delay_frames = ${result.take.audio_delay_frames}\n")
+        out.push("delivered_lufs = ${podio.text.float_repr(result.leveled.rendered.integrated)}\n")
+        out.push("delivered_true_peak_db = ${podio.text.float_repr(result.leveled.rendered.peak)}\n")
+    }
+    std.sys.write_text(path, out)?
+}

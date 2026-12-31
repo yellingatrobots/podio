@@ -1,0 +1,9 @@
+namespace podio.pairs
+
+test "a pair with one high peak stays matched below the target without limiting" {
+    let first = podio.ffmpeg.Loudness { integrated: -30.0, peak: -8.0 }
+    let second = podio.ffmpeg.Loudness { integrated: -25.0, peak: -10.0 }
+    let gain = gains([first, second])
+    assert gain[0] == 7.0 && gain[1] == 2.0
+    assert first.integrated + gain[0] == second.integrated + gain[1]
+}

@@ -8,28 +8,21 @@ import shutil
 import subprocess
 import tomllib
 from contextlib import redirect_stdout
-from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from podio import tune
-from podio.autotune import propose
-from podio.cli import RIGS, main
-from podio.config import find_rigs, load_take, rig_chain, user_config_dir
-from podio.deliver import measure
-from podio.levels import Measured
-from podio.levers import COMPLAINTS, LEVERS
-from podio.rigs import Rigs
-from podio.session import from_json, replay, to_json
-from podio.stages import build_stage
+from blood.judge.blackbox import main
+from blood.judge.probes import RIGS, load_take, measure, probe, propose, stages
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
 )
 
 SPEECH = Path(__file__).parent.parent / "test_audio" / "clean.m4a"
-SHIPPED = Rigs((RIGS,))
+descriptions, COMPLAINTS = probe("glossary", None)
+LEVERS = {item["name"]: SimpleNamespace(**item) for item in descriptions}
 
 
 @pytest.fixture(scope="module")
@@ -87,7 +80,7 @@ def started(alex, muddy_episode):
 @pytest.fixture(scope="module")
 def profile(muddy_episode):
     """What the recorded speech of `talk` measures as."""
-    return session_of(muddy_episode / "alex.wav")[0].profile
+    return SimpleNamespace(**session_of(muddy_episode / "alex.wav")["profile"])
 
 
 @pytest.fixture
@@ -115,24 +108,58 @@ def refused(capsys, *argv: str) -> str:
 
 def stage_of(chain: list[dict], name: str) -> dict:
     """Every setting of one stage of a chain."""
-    return build_stage(next(s for s in chain if s["name"] == name)).model_dump()
+    return next(s for s in stages(chain) if s["name"] == name)
 
 
-def stages(chain: list[dict]) -> list:
-    return [build_stage(spec) for spec in chain]
+def workspace(take):
+    return take.parent / ".podio" / "tune" / take.stem
 
 
-def session_of(take: Path):
-    return from_json((tune.workspace(take) / tune.SESSION).read_text())
+def session_of(take):
+    return json.loads((workspace(take) / "session.json").read_text())
+
+
+def replay(session):
+    return probe("session", dict(source=json.dumps(session), undo=False))
+
+
+def value(chain, lever, floor=-60.0):
+    return probe("read", dict(chain=chain, lever=lever, floor=floor))
+
+
+def test_undo_restores_every_position_and_session_round_trips(muddy_episode):
+    session = session_of(muddy_episode / "alex.wav")
+    chain = tomllib.loads((RIGS / "default.toml").read_text())["stage"]
+    session.update(chain=chain, seed=99, about={"take": "josh"}, events=[{"heard": ["muddy", "uneven"]}])
+    before = [replay(session)]
+
+    def add(**event):
+        session["events"].append(event)
+        before.append(replay(session))
+
+    add(lever="mud")
+    for target in [-3.0, -3.5, -3.5]:
+        first, second = [value(chain, "mud") for chain in before[-1]["pair"]]
+        assert target in (first, second)
+        add(answer="first" if first == target else "second")
+    add(lever="compression")
+    add(answer="same")
+    assert len({str(p) for p in before}) == len(before)
+    current = before[-1]
+    assert json.loads(current["text"]) == session
+    assert replay(json.loads(current["text"])) == current
+    for expected in reversed(before[:-1]):
+        current = probe("session", dict(source=current["text"], undo=True))
+        assert current == expected
 
 
 def lever_values(take: Path, name: str) -> tuple[float, float]:
     """The value of the lever in each of the pair, the one heard first first:
     what the report does not say."""
-    session, _ = session_of(take)
-    measured = Measured(floor_db=session.profile.floor_db)
-    first, second = replay(session).pair
-    return LEVERS[name].read(first, measured), LEVERS[name].read(second, measured)
+    session = session_of(take)
+    first, second = replay(session)["pair"]
+    floor = session["profile"]["floor_db"]
+    return value(first, name, floor), value(second, name, floor)
 
 
 def set_lever(step, take: Path, name: str, favourite: float) -> dict:
@@ -178,10 +205,10 @@ def test_a_take_with_settings_of_its_own_starts_from_those(josh, step):
 
     report = step(josh, "start", "muddy")
 
-    session, _ = session_of(josh)
+    chain = session_of(josh)["chain"]
     assert (report["proposed"], report["changes"]) == ([], [])
-    assert stages(session.chain) == stages(load_take(josh, SHIPPED).chain)
-    assert LEVERS["mud"].read(session.chain, Measured(floor_db=-60.0)) == 2.0
+    assert stages(chain) == stages(load_take(josh).chain)
+    assert value(chain, "mud") == 2.0
 
 
 def test_a_clipped_take_is_warned_of_whether_it_has_settings_or_not(
@@ -233,13 +260,11 @@ def test_which_of_a_pair_is_which_is_not_in_the_report_before_the_answer(
     """Two sessions that differ only in which value is heard first give the
     same report, and their files the other way round."""
     step(alex, "lever", "mud")
-    session, about = session_of(alex)
+    session = session_of(alex)
     by_first: dict[float, dict] = {}
     files: dict[float, tuple[bytes, bytes]] = {}
     for seed in range(40):
-        (tune.workspace(alex) / tune.SESSION).write_text(
-            to_json(replace(session, seed=seed), about)
-        )
+        (workspace(alex) / "session.json").write_text(json.dumps(dict(session, seed=seed)))
         first, _ = lever_values(alex, "mud")
         if first in by_first:
             continue
@@ -288,10 +313,9 @@ def test_accept_changes_only_the_lines_of_the_take_and_prep_reads_exactly_its_ch
     config.write_text(HAND_WRITTEN)
     step(josh, "start", "boxy")
     set_lever(step, josh, "box", -8.0)
-    session, _ = session_of(josh)
-    chain = replay(session).chain
+    chain = replay(session_of(josh))["chain"]
     # The lever was at 0 dB, and one search goes over half of it from there.
-    box = LEVERS["box"].read(chain, Measured(floor_db=-60.0))
+    box = value(chain, "box")
     assert box == -3.5
     # Nothing is written before accept.
     assert config.read_text() == HAND_WRITTEN
@@ -314,9 +338,9 @@ def test_accept_changes_only_the_lines_of_the_take_and_prep_reads_exactly_its_ch
     )
     assert report["backup"] == str(config) + ".bak"
     assert (josh.parent / "audio.toml.bak").read_text() == HAND_WRITTEN
-    take = load_take(josh, SHIPPED)
-    assert (take.rig, take.audio_delay_frames) == ("josh", 2)
-    assert take.censor.wordlist == josh.parent / "josh_words.toml"
+    take = load_take(josh)
+    assert (take.rig, take.delay) == ("josh", 2)
+    assert Path(take.wordlist) == josh.parent / "josh_words.toml"
     assert stages(take.chain) == stages(chain)
 
 
@@ -341,7 +365,7 @@ def test_with_no_play_the_pair_is_rendered_and_nothing_is_played(
     alex, started, step, played
 ):
     step(alex, "lever", "mud")
-    for path in (tune.workspace(alex)).glob("*.wav"):
+    for path in workspace(alex).glob("*.wav"):
         path.unlink()
 
     report = step(alex, "play")
@@ -428,8 +452,8 @@ def test_auto_sets_up_a_take_with_no_rig_and_asks_nothing(
     captured = capsys.readouterr()
     config = alex.parent / "audio.toml"
     assert captured.out == f"wrote {config} ([takes.alex])\n"
-    take = load_take(alex, SHIPPED)
-    proposal = propose(profile, rig_chain(SHIPPED, "default"))
+    take = load_take(alex)
+    proposal = propose(profile, tomllib.loads((RIGS / "default.toml").read_text())["stage"])
     assert take.rig == "default"
     assert stages(take.chain) == stages(proposal.chain)
     assert [line.removeprefix("alex   ") for line in captured.err.splitlines()] == (
@@ -453,7 +477,7 @@ def test_auto_replaces_the_settings_a_take_has_only_with_force(alex, capsys):
     assert config.read_text() == by_ear
 
     assert main(["tune", str(alex), "--auto", "--force"]) == 0
-    assert stage_of(load_take(alex, SHIPPED).chain, "deesser")["intensity"] != 0.9
+    assert stage_of(load_take(alex).chain, "deesser")["intensity"] != 0.9
     assert (alex.parent / "audio.toml.bak").read_text() == by_ear
 
 
@@ -470,14 +494,14 @@ def test_the_measures_leave_a_stage_that_the_rig_has_set(
         "enabled = false\nbands = []",
         "enabled = true\nbands = [{ f = 280, width = 1, gain_db = -4 }]",
     ).replace("intensity = 0.4", "intensity = 0.7"))
-    rig = load_take(alex, Rigs((rigs,))).chain
+    rig = load_take(alex, rigs).chain
 
     assert main(["tune", str(alex), *command, "--rigs", str(rigs)]) == 0
 
     if command == ["--auto"]:
-        chain = load_take(alex, Rigs((rigs,))).chain
+        chain = load_take(alex, rigs).chain
     else:
-        chain = session_of(alex)[0].chain
+        chain = session_of(alex)["chain"]
     for kept in ("eq", "deesser"):
         assert stage_of(chain, kept) == stage_of(rig, kept)
     # What nobody has set is still set from the measures.
@@ -491,13 +515,12 @@ def test_auto_can_write_the_chain_as_a_rig_and_a_second_take_uses_it(
 
     rig = no_user_config / "podio" / "rigs" / "alex.toml"
     assert f"wrote {rig}\n" in capsys.readouterr().out
-    chain = load_take(alex, SHIPPED).chain
+    chain = load_take(alex).chain
     second = alex.parent.parent / "episode2" / "alex.wav"
     second.parent.mkdir()
     shutil.copy(talk, second)
     assert main(["debug", "clean", str(second), "--dry-run"]) == 0
-    rigs = find_rigs(None, RIGS, user_config_dir())
-    assert stages(load_take(second, rigs).chain) == stages(chain)
+    assert stages(load_take(second, rig.parent).chain) == stages(chain)
     # A session on the second take starts from the rig, and finds it set.
     assert main(["tune", str(second), "start", "nothing", "--no-play"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -552,7 +575,7 @@ def test_at_the_keys_a_take_is_measured_asked_about_compared_and_accepted(
     assert "mud: the first was " in shown
     assert "the changes so far:" in shown
     assert f"wrote {alex.parent / 'audio.toml'}" in shown
-    assert load_take(alex, SHIPPED).rig == "default"
+    assert load_take(alex).rig == "default"
     assert not (alex.parent / ".podio").exists()
     # Each pair was played once, the first and then the second.
     names = [Path(line.split()[-1]).name for line in played.read_text().splitlines()]
@@ -610,5 +633,5 @@ def test_the_guide_names_every_lever_and_every_word_there_is(capsys):
         assert f"`{name}`: {lever.purpose}" in guide
         assert lever.harm in guide
     for word, complaint in COMPLAINTS.items():
-        assert f"`{word}`: {complaint.heard}" in guide
+        assert f"`{word}`: {complaint}" in guide
     assert "{{" not in guide

@@ -1,0 +1,107 @@
+namespace podio.speech
+
+// One 10 ms window can be the burst of a stop. A vowel lasts several.
+pub const WINDOW_SECONDS: f64 = 0.01
+pub const JOIN_WINDOWS: u64 = 12
+priv const MIN_VOICED: u64 = 5
+priv const HANDLE: u64 = 10
+
+@derive(std.Json, Copy)
+pub struct Bounds { pub start: f64, pub end: f64 }
+
+pub fn power(decibels: f64) -> f64 needs { podio.levels.Libm } { podio.levels.Libm.pow(10.0, decibels / 10.0) }
+
+// Python 3.12 sums floats with a compensated partial sum. Keep the low
+// part too: a last-bit difference can choose another equally loud excerpt.
+pub fn mean_level(levels: [f64]) -> f64 needs { podio.levels.Libm } {
+    let total = 0.0f64
+    let low = 0.0f64
+    for decibels in levels {
+        let energy = power(decibels)
+        let next = total + energy
+        low += if total.abs() >= energy.abs() { (total - next) + energy } else { (energy - next) + total }
+        total = next
+    }
+    if total == 0.0 { return std.f64.NEG_INFINITY }
+    10.0 * podio.levels.Libm.log10((total + low) / levels.len().to_f64())
+}
+
+pub fn speech_level(levels: Vec<f64>) -> f64 needs { podio.levels.Libm } {
+    let loudest = std.f64.NEG_INFINITY
+    for level in levels { loudest = std.f64.max(loudest, level) }
+    if loudest == std.f64.NEG_INFINITY { return loudest }
+    let loud = [level for level in levels if level >= loudest - 20.0]
+    mean_level(loud)
+}
+
+pub fn voiced_windows(voice: Vec<f64>) -> Vec<u64> needs { podio.levels.Libm } {
+    let level = speech_level(voice)
+    let voiced: Vec<u64> = []
+    if level == std.f64.NEG_INFINITY { return voiced }
+    let group = 0u64
+    for window in 0..voice.len() {
+        if voice[window] < level - 15.0 { continue }
+        let count = voiced.len()
+        if count > 0 && window - voiced[count - 1] - 1 > JOIN_WINDOWS {
+            if count - group < MIN_VOICED { voiced.truncate(group) }
+            group = voiced.len()
+        }
+        voiced.push(window)
+    }
+    if voiced.len() - group < MIN_VOICED { voiced.truncate(group) }
+    voiced
+}
+
+priv fn outward(levels: Vec<f64>, edge: u64, step: i64, least: f64, gap: u64) -> u64 {
+    let last = edge
+    let index = edge.to_i64() + step
+    let quiet = 0u64
+    while index >= 0 && index < levels.len().to_i64() && quiet <= gap {
+        if levels[index.to_u64()] >= least {
+            last = index.to_u64();
+            quiet = 0
+        }
+        else { quiet += 1 }
+        index += step
+    }
+    last
+}
+
+priv fn extend(full: Vec<f64>, edge: u64, step: i64, level: f64) -> u64 {
+    // Cross the closure before a consonant, then follow a soft tail only
+    // while it continues unbroken. A later breath is outside the word.
+    let consonant = outward(full, edge, step, level - 20.0, JOIN_WINDOWS)
+    outward(full, consonant, step, level - 30.0, 0)
+}
+
+pub fn length(samples: u64) -> f64 { (samples * 1000 / podio.ffmpeg.WORKING_RATE).to_f64() / 1000.0 }
+
+pub fn speech_bounds(full: Vec<f64>, voice: Vec<f64>, samples: u64) -> Option<Bounds>
+    needs { podio.levels.Libm } fails { podio.config.Invalid } {
+    if full.len() != voice.len() {
+        fail podio.config.Invalid {
+            message: "the two level tracks are not of one recording: ${full.len()} windows and ${voice.len()}" }
+    }
+    let whole = full.len() * podio.ffmpeg.SPEECH_WINDOW_SAMPLES
+    if samples > whole || whole - samples >= podio.ffmpeg.SPEECH_WINDOW_SAMPLES {
+        fail podio.config.Invalid {
+            message: "${full.len()} windows are not the windows of a recording of $samples samples" }
+    }
+    let voiced = voiced_windows(voice)
+    if voiced.is_empty() { return .None }
+    let level = speech_level(full)
+    let first = extend(full, voiced[0], -1, level)
+    let last = extend(full, voiced[voiced.len() - 1], 1, level)
+    let start = (std.num.max(first, HANDLE) - HANDLE).to_f64() / 100.0
+    let end = std.f64.min((last + 1 + HANDLE).to_f64() / 100.0, length(samples))
+    .Some(Bounds { start, end })
+}
+
+pub fn find(ffmpeg: podio.ffmpeg.Ffmpeg, source: str) -> Option<Bounds>
+    needs { std.sys.Process, podio.levels.Libm } fails { podio.ffmpeg.Failed, podio.config.Invalid, std.sys.IoError } {
+    let report = podio.ffmpeg.run_stdout(ffmpeg.speech_levels(source, false))?
+    let full = podio.ffmpeg.parse_window_levels(report)?
+    let samples = podio.ffmpeg.parse_window_samples(report)?
+    let voice = podio.ffmpeg.parse_window_levels(podio.ffmpeg.run_stdout(ffmpeg.speech_levels(source, true))?)?
+    speech_bounds(full, voice, samples)?
+}

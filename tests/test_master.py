@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from podio import ffmpeg
-from podio.cli import main
-from podio.master import bus_chain, output_path
+from blood.judge.blackbox import main
+from blood.judge.probes import measure as loudness_of
+from blood.judge.probes import run
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
@@ -36,13 +36,6 @@ def make_export(path: Path, seconds: int = 12):
         ],
         check=True,
     )
-
-
-def loudness_of(path: Path) -> tuple[float, float]:
-    return ffmpeg.parse_loudness(ffmpeg.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
-         "-af", "ebur128=peak=true", "-f", "null", "-"]
-    ))
 
 
 def streams_of(path: Path) -> list[str]:
@@ -99,7 +92,7 @@ def test_no_compress_still_lands_on_delivery_loudness(export, tmp_path):
 
 def test_the_bus_compressor_narrows_the_gap_between_loud_and_quiet(export, tmp_path):
     def quiet_half_rms(path: Path) -> float:
-        output = ffmpeg.run(
+        output = run(
             ["ffmpeg", "-hide_banner", "-nostats", "-t", "5", "-i", str(path),
              "-af", "volumedetect", "-f", "null", "-"]
         )
@@ -112,18 +105,6 @@ def test_the_bus_compressor_narrows_the_gap_between_loud_and_quiet(export, tmp_p
     # Both land on the same integrated loudness, which the loud half sets, so
     # a narrower range shows as a louder quiet half.
     assert quiet_half_rms(compressed) > quiet_half_rms(plain) + 1.0
-
-
-def test_the_bus_chain_gains_to_delivery_loudness_before_it_compresses():
-    gain, compressor = bus_chain(-24.0, compress=True).split(",")
-    assert gain == "volume=8dB"
-    assert compressor.startswith("acompressor=threshold=-18dB:ratio=2:")
-    assert bus_chain(-12.5, compress=False) == "volume=-3.5dB"
-
-
-def test_the_master_is_named_after_the_export_and_is_always_an_mp4():
-    assert output_path(Path("ep/episode.mov")) == Path("ep/episode_mastered.mp4")
-    assert output_path(Path("episode.mp4")) == Path("episode_mastered.mp4")
 
 
 def test_a_missing_export_is_an_error_and_writes_nothing(tmp_path):

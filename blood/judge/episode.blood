@@ -1,0 +1,27 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Edit { directory: str, name: str, rig: str, @std.Json(raw) original: str, @std.Json(raw) chain: str,
+    frames: i64 }
+
+priv fn optional_file(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+}
+
+priv fn episode_case(line: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad,
+    podio.config.Invalid } {
+    let input = std.json.decode<Edit>(line)?
+    let original = podio.session.read_chain(input.original)?
+    let chain = podio.session.read_chain(input.chain)?
+    let section = podio.episode.take_section(input.directory, input.name, input.rig, original, chain)?
+    let written: Option<str> = try { podio.episode.write_take(input.directory, input.name, input.rig, original,
+            chain)? } catch {
+        podio.config.Invalid { message } => .Some(message),
+        _ => ?
+    }
+    let file = podio.path.join(input.directory, "audio.toml")
+    let rig = podio.episode.rig_path(input.directory, "mine", false)?
+    podio.episode.write_rig(rig, chain, input.frames, "${input.name}.wav")?
+    std.json.encode<Vec<Option<str>>>([.Some(section), written, optional_file(file)?, optional_file("$file.bak")?,
+        optional_file(rig)?])
+}

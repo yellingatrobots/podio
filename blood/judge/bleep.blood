@@ -1,0 +1,29 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Pcm {
+    samples: str
+    rate: u64
+    channels: u64
+    bounds: Vec<podio.bleep.Bounds>
+    freq: f64
+    amplitude: i64
+    fade: f64
+    chunk: u64
+}
+
+priv fn pcm(line: str) -> str needs { podio.levels.Libm } fails { std.json.Bad, std.Malformed } {
+    let input = std.json.decode<Pcm>(line)?
+    let samples = std.enc.hex_decode_vec(input.samples)?
+    let plan = podio.bleep.plan(input.bounds, input.rate, input.channels, input.freq, input.amplitude, input.fade)
+    let whole = podio.bleep.bleep_pcm(samples, plan)
+    let step = input.chunk * input.channels * 4
+    let byte_index = 0u64
+    while byte_index < samples.len() {
+        let end = std.num.min(byte_index + step, samples.len())
+        plan.splice(mut samples.slice_mut(byte_index, end), byte_index / (4 * input.channels))
+        byte_index = end
+    }
+    assert samples == whole
+    std.json.encode(std.enc.hex_str(samples))
+}

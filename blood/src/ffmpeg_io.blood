@@ -1,0 +1,210 @@
+namespace podio.ffmpeg
+
+priv fn command(args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(args[0])
+    cmd.args = args.slice(1, args.len())
+    cmd
+}
+
+priv fn cannot_start(exe: str, kind: std.sys.IoKind) -> Failed {
+    let reason = if kind is .NotFound { "No such file or directory" } else { "Permission denied" }
+    let hint = "install an ffmpeg with the OpenAL capture device, or set $$PODIO_FFMPEG to the path of one"
+    Failed { message: "cannot run ffmpeg ($exe: $reason); $hint" }
+}
+
+priv fn failure(args: Vec<str>, stderr: str) -> Failed {
+    let line = std.text.join(args, " ")
+    Failed { message: "ffmpeg failed:\n  $line\n\n${stderr.trim()}" }
+}
+
+priv fn execute(args: Vec<str>, probe: bool) -> std.sys.Output needs { std.sys.Process } fails { Failed,
+    std.sys.IoError } {
+    let out = try { std.sys.Process.run_status(command(args))? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .Denied => fail cannot_start(args[0], kind),
+        _ => ?
+    }
+    if !probe && out.status != .Code(0) { fail failure(args, out.stderr) }
+    out
+}
+
+pub fn run(args: Vec<str>) -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let result = execute(args, false)?
+    result.stderr
+}
+
+pub fn run_stdout(args: Vec<str>) -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let result = execute(args, false)?
+    result.stdout
+}
+
+// Devices and descriptions are queries, not encodes. ffmpeg reports them
+// on either stream and can exit unsuccessfully after a complete answer.
+pub fn probe(args: Vec<str>) -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let result = execute(args, true)?
+    result.stdout.push(result.stderr)
+    result.stdout
+}
+
+pub fn Ffmpeg.describe(ffmpeg: Ffmpeg, src: str) -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    probe([ffmpeg.exe.clone(), "-hide_banner", "-i", src.clone()])?
+}
+
+pub fn Ffmpeg.has_picture(ffmpeg: Ffmpeg, src: str) -> bool needs { std.sys.Process } fails { Failed,
+    std.sys.IoError } {
+    parse_has_picture(ffmpeg.describe(src)?)
+}
+
+pub fn Ffmpeg.frame_rate(ffmpeg: Ffmpeg, src: str) -> f64 needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    parse_frame_rate(ffmpeg.describe(src)?)?
+}
+
+pub fn Ffmpeg.encode_video(ffmpeg: Ffmpeg, src: str, audio: str, dst: str, delay: f64, comment: str)
+    needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    // Never pad unless there is a moving picture to stop the encoder.
+    let _ = run(ffmpeg.video(src, audio, dst, delay, ffmpeg.has_picture(src)?, comment))?
+}
+
+// Read fmt from a real WAV header, not a layout name in a diagnostic.
+priv fn wav_shape(bytes: [u8]) -> Option<Shape> {
+    if bytes.len() < 12 || std.bytes.load_u32_le(bytes, 0) != 0x46464952 || std.bytes.load_u32_le(bytes,
+        8) != 0x45564157 { return .None }
+    let offset = 12u64
+    while offset + 8 <= bytes.len() {
+        let size = std.bytes.load_u32_le(bytes, offset + 4).to_u64()
+        if std.bytes.load_u32_le(bytes, offset) == 0x20746d66 && size >= 16 && offset + 24 <= bytes.len() {
+            let rate = std.bytes.load_u32_le(bytes, offset + 12).to_u64()
+            let channels = std.bytes.load_u16_le(bytes, offset + 10).to_u64()
+            if rate == 0 || channels == 0 { return .None }
+            return .Some(Shape { rate, channels })
+        }
+        offset += 8 + size + size % 2
+    }
+    .None
+}
+
+pub fn Ffmpeg.audio_shape(ffmpeg: Ffmpeg, src: str) -> Shape needs { std.sys.Process } fails { Failed,
+    std.sys.IoError } {
+    let args = ffmpeg.shape_command(src)
+    let out = try { std.sys.run_bytes(command(args), 0)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .Denied => fail cannot_start(ffmpeg.exe, kind),
+        _ => ?
+    }
+    if out.truncated { fail Failed { message: "ffmpeg returned too much data for a WAV header" } }
+    if out.status != .Code(0) { fail failure(args, std.text.from_utf8_lossy(out.stderr)) }
+    let .Some(shape) = wav_shape(out.stdout) else { fail Failed { message: "ffmpeg decoded no audio from $src: " } }
+    shape
+}
+
+priv fn spawn(args: Vec<str>, input: std.sys.StdinMode, output: std.sys.Stream,
+    error: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stdin: input, stdout: output.clone(), stderr: error.clone(),
+        own_group: false, reset_sigpipe: true }
+    try { std.sys.spawn_io(command(args), options)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .Denied => fail cannot_start(args[0], kind),
+        _ => ?
+    }
+}
+
+// Capture streams are drained by IoChild on every read/write. Keep only a
+// block of audio in memory, carrying a torn frame into the next read.
+@derive(Copy)
+priv enum End { Complete, Short, Torn }
+priv fn pump(mut decoder: std.sys.IoChild, mut encoder: std.sys.IoChild, plan: podio.bleep.Plan, width: u64) -> End
+    needs { podio.levels.Libm } fails { std.sys.IoError } {
+    let block = std.bytes.Bytes.new()
+    let offset = 0u64
+    while decoder.read_stdout_some(mut block)? > 0 {
+        let size = block.len() - block.len() % width
+        if size == 0 { continue }
+        plan.splice(mut block.slice_mut(0, size), offset)
+        try { encoder.write_all(block.view_of()[0..size])? } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => return .Short,
+            _ => ?
+        }
+        offset += size / width
+        if size == block.len() { block.clear() }
+        else {
+            let tail = block.view_of()[size..block.len()].to_vec()
+            block.clear()
+            block.push_bytes(tail)
+        }
+    }
+    if block.is_empty() { .Complete } else { .Torn }
+}
+
+pub fn Ffmpeg.stream(ffmpeg: Ffmpeg, src: str, encode: Vec<str>, shape: Shape, plan: podio.bleep.Plan)
+    needs { std.sys.Process, podio.levels.Libm } fails { Failed, std.sys.IoError } {
+    let decode = ffmpeg.decode(src)
+    let encoder = spawn(encode, .Pipe, .Null, .Capture)?
+    let decoder = try { spawn(decode, .Null, .Capture, .Capture)? } catch {
+        error => {
+            std.sys.IoChild.abort(move encoder);
+            fail error
+        }
+    }
+    let end = try { pump(mut decoder, mut encoder, plan, shape.channels * podio.bleep.SAMPLE_BYTES)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.IoChild.abort(move decoder)
+            std.sys.IoChild.abort(move encoder)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if end is .Short {
+        // -shortest can legitimately close the pipe early. Its status decides.
+        std.sys.IoChild.abort(move decoder)
+    } else {
+        let read = try { std.sys.IoChild.close(move decoder)? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.IoChild.abort(move encoder);
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        if read.status != .Code(0) || end is .Torn {
+            std.sys.IoChild.abort(move encoder)
+            if end is .Torn { fail Failed { message: "ffmpeg stopped inside a frame of $src" } }
+            fail failure(decode, read.stderr)
+        }
+    }
+    let written = std.sys.IoChild.close(move encoder)?
+    if written.status != .Code(0) { fail failure(encode, written.stderr) }
+}
+
+pub fn attach(args: Vec<str>) -> i32 needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let child = spawn(args, .Inherit, .Inherit, .Inherit)?
+    match std.sys.IoChild.wait(move child)? {
+        .Code(code) => code.to_i32(),
+        .Signal(signal) => -signal.to_i32(),
+        .Unknown => -1
+    }
+}
+
+pub fn Ffmpeg.play(ffmpeg: Ffmpeg, paths: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed,
+    std.sys.IoError } {
+    let player = std.sys.which("ffplay", .AllowScripts)
+    if std.sys.which(ffmpeg.exe, .AllowScripts) is .Some(path) {
+        if std.sys.which(podio.path.sibling(path, "ffplay"),
+            .AllowScripts) is .Some(beside) { player = .Some(beside.clone()) }
+    }
+    let .Some(found) = player else {
+        let files = std.text.join(paths, ", ")
+        fail Failed { message: "no ffplay to play with, beside ffmpeg or on PATH; play these with any player: $files" }
+    }
+    for path in paths {
+        let result = execute([found.clone(), "-nodisp", "-autoexit", "-loglevel", "error", path.clone()], true)?
+        if result.status != .Code(0) { fail Failed { message: "ffplay could not play $path: ${result.stderr.trim()}" } }
+    }
+}
+
+// Preserve the extension (container selection) and publish by sibling rename.
+pub fn partial(path: str) -> str { podio.path.sibling(path, ".${podio.path.file(path)}") }
+pub fn publish(destination: str) needs { std.sys.Fs } fails { Failed } {
+    let source = partial(destination)
+    try { std.sys.Fs.rename(source, destination)? } catch {
+        std.sys.IoError { kind,
+            .. } => fail Failed { message: "${podio.path.io_message(source, kind)} -> ${podio.text.repr(destination)}" }
+    }
+}
+
+pub fn discard(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}

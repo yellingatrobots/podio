@@ -1,0 +1,66 @@
+namespace podio.session
+
+// Saved sessions do not store the order played. Reproduce the first
+// choice of Python's version-2 string-seeded Random for each event. This
+// generator is only for blind listening, never for security or seed creation.
+priv fn words(label: str) -> Vec<u32> {
+    let digest = std.crypto.sha512(label)
+    let key = Vec.filled((label.len() + 67) / 4, 0u32)
+    for index in 0..label.len() + 64 {
+        let byte = if index < label.len() { label.byte(index) } else { digest[index - label.len()] }
+        let word_index = (label.len() + 63 - index) / 4
+        key[word_index] = (key[word_index] << 8) | byte.to_u32()
+    }
+    key
+}
+
+// MT19937 init_by_array uses arithmetic modulo 2^32 throughout.
+@overflow(wrap)
+priv fn initial(key: Vec<u32>) -> Vec<u32> {
+    let state = Vec.filled(624, 0u32)
+    state[0] = 19650218
+    for index in 1..624 {
+        let previous = state[index - 1]
+        state[index] = 1812433253u32 * (previous ^ (previous >> 30)) + index.to_u32()
+    }
+    let index = 1u64
+    for round_index in 0..624 {
+        let key_index = round_index % key.len()
+        let previous = state[index - 1]
+        state[index] = (state[index] ^ ((previous ^ (previous >> 30)) * 1664525)) + key[key_index] + key_index.to_u32()
+        index += 1
+        if index == 624 {
+            state[0] = state[623];
+            index = 1
+        }
+    }
+    for _ in 0..623 {
+        let previous = state[index - 1]
+        state[index] = (state[index] ^ ((previous ^ (previous >> 30)) * 1566083941)) - index.to_u32()
+        index += 1
+        if index == 624 {
+            state[0] = state[623];
+            index = 1
+        }
+    }
+    state[0] = 0x80000000
+    state
+}
+
+priv fn gentler_first(seed: u64, index: u64) -> bool fails { podio.config.Invalid } {
+    let state = initial(words("$seed/$index"))
+    // choice of two uses getrandbits(2), rejecting 2 and 3. Twist only
+    // as many words as needed, and bound rejection to one complete block.
+    for slot in 0..624 {
+        let combined = (state[slot] & 0x80000000) | (state[(slot + 1) % 624] & 0x7fffffff)
+        let twist = if (combined & 1) == 1 { 0x9908b0dfu32 } else { 0u32 }
+        state[slot] = state[(slot + 397) % 624] ^ (combined >> 1) ^ twist
+        let sample = state[slot]
+        sample = sample ^ (sample >> 11)
+        sample = sample ^ ((sample << 7) & 0x9d2c5680)
+        sample = sample ^ ((sample << 15) & 0xefc60000)
+        sample = sample ^ (sample >> 18)
+        if (sample >> 30) < 2 { return (sample >> 30) == 0 }
+    }
+    fail podio.config.Invalid { message: "could not draw the order of the pair" }
+}

@@ -1,0 +1,271 @@
+namespace podio.profile
+
+pub const BANDS: [str; 7] = ["boom", "mud", "box", "mid", "presence", "sibilance", "air"]
+priv const LOW: [u64; 7] = [80, 200, 400, 800, 2000, 5000, 9000]
+priv const HIGH: [u64; 7] = [160, 400, 800, 2000, 5000, 9000, 16000]
+pub const REFERENCE_ESS_DB: f64 = -10.7
+pub const REFERENCE_SPREAD_DB: f64 = 6.4
+pub const EXCERPT_SECONDS: f64 = 8.0
+priv const ROOM_WINDOWS: u64 = 30
+
+pub fn reference(band: str) -> f64 {
+    match band {
+        "boom" => -4.2,
+        "mud" => 1.6,
+        "box" => 3.7,
+        "presence" => -5.0,
+        "sibilance" => -15.8,
+        "air" => -23.3,
+        _ => {
+            assert false;
+            return std.f64.NAN
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct Profile {
+    pub floor_db: f64
+    pub speech_db: f64
+    pub room_db: Option<f64>
+    pub soft_db: Option<f64>
+    pub true_peak_db: f64
+    pub tone: Map<str, f64>
+    pub ess_db: f64
+    pub spread_db: Option<f64>
+    pub excerpts: Map<str, Vec<f64>>
+}
+
+pub fn Profile.off(profile: Profile, band: str) -> f64 {
+    let .Some(level) = profile.tone.lookup(band) else {
+        assert false;
+        return std.f64.NAN
+    }
+    level - reference(band)
+}
+
+@derive(std.Json)
+pub struct Passes {
+    pub full: Vec<f64>, pub voice: Vec<f64>, pub bands: Vec<Vec<f64>>,
+    pub samples: u64, pub floor: f64, pub peak: f64
+}
+
+priv fn percentile(move values: Vec<f64>, fraction: f64) -> Option<f64> {
+    if values.is_empty() { return .None }
+    values.sort_unstable_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    .Some(values[(values.len().to_f64() * fraction).to_u64()])
+}
+
+priv fn distances(voiced: Vec<u64>, count: u64) -> Vec<u64> {
+    let distance = Vec.filled(count, count)
+    for window in voiced { distance[window] = 0 }
+    for window in 1..count { distance[window] = std.num.min(distance[window], distance[window - 1] + 1) }
+    for offset in 1..count {
+        let window = count - offset - 1
+        distance[window] = std.num.min(distance[window], distance[window + 1] + 1)
+    }
+    distance
+}
+
+priv fn spread(full: Vec<f64>, voiced: Vec<u64>) -> Option<f64> needs { podio.levels.Libm } {
+    // Use 3-second phrases containing at least 1.2 seconds of voice.
+    let levels: Vec<f64> = []
+    let stretch: Vec<f64> = []
+    let group = 0u64
+    for window in voiced {
+        if window / 300 != group {
+            if stretch.len() >= 120 { levels.push(podio.speech.mean_level(stretch)) }
+            stretch.clear()
+            group = window / 300
+        }
+        stretch.push(full[window])
+    }
+    if stretch.len() >= 120 { levels.push(podio.speech.mean_level(stretch)) }
+    if levels.len() < 10 { return .None }
+    let high = percentile(levels.clone(), 0.90)?
+    let low = percentile(move levels, 0.10)?
+    .Some(high - low)
+}
+
+@derive(Copy)
+priv struct Totals { voice: u64 = 0, room: u64 = 0, sharp: u64 = 0, loud: f64 = 0.0, speech: f64 = 0.0 }
+
+priv fn running(passes: Passes, distance: Vec<u64>, ess: f64) -> Vec<Totals> needs { podio.levels.Libm } {
+    let sums: Vec<Totals> = [Totals {}]
+    let total = Totals {}
+    for window in 0..passes.full.len() {
+        let power = podio.speech.power(passes.full[window])
+        total.loud += power
+        if distance[window] == 0 {
+            total.voice += 1;
+            total.speech += power
+        }
+        if distance[window] > ROOM_WINDOWS && passes.full[window] > podio.ffmpeg.SILENCE_LIMIT_DB { total.room += 1 }
+        if distance[window] <= podio.speech.JOIN_WINDOWS && passes.bands[5][window] >= ess { total.sharp += 1 }
+        sums.push(total)
+    }
+    sums
+}
+
+priv fn score(before: Totals, after: Totals, purpose: str, speech: f64) -> (bool, f64) needs { podio.levels.Libm } {
+    let voiced = after.voice - before.voice
+    match purpose {
+        "loudest" => (false, after.loud - before.loud),
+        "ess" => (false, (after.sharp - before.sharp).to_f64()),
+        "room" => (false, std.num.min(after.room - before.room, voiced).to_f64()),
+        "typical" => {
+            if voiced == 0 { return (false, std.f64.NEG_INFINITY) }
+            let mean = (after.speech - before.speech) / voiced.to_f64()
+            (voiced >= 320, -(10.0 * podio.levels.Libm.log10(mean) - speech).abs())
+        },
+        _ => {
+            assert false;
+            return (false, std.f64.NAN)
+        }
+    }
+}
+
+priv fn excerpts(passes: Passes, distance: Vec<u64>, speech: f64, ess: f64) -> Map<str, Vec<f64>>
+    needs { podio.levels.Libm } {
+    let count = passes.full.len()
+    let out = Map.new<str, Vec<f64>>()
+    let purposes: Vec<str> = ["room", "typical", "loudest", "ess"]
+    if count <= 800 {
+        for name in purposes { out.insert(name.clone(), [0.0, podio.speech.length(passes.samples)]) }
+        return out
+    }
+    let sums = running(passes, distance, ess)
+    let picked = Map.new<str, u64>()
+    // Pick the least replaceable excerpts first. A non-overlapping stretch
+    // always beats an overlapping one, then the best score, then the earliest.
+    for name in ["loudest", "ess", "room", "typical"] {
+        let best = 0u64
+        let free = false
+        let enough = false
+        let value = std.f64.NEG_INFINITY
+        for second in 0..=(count - 800) / 100 {
+            let start = second * 100
+            let available = for other in picked.values_view() {
+                if start < other + 800 && other < start + 800 { break false }
+            } else { true }
+            if free && !available { continue }
+            let (priority, points) = score(sums[start], sums[start + 800], name, speech)
+            if (available && !free) || (priority && !enough) || (priority == enough && points > value) {
+                best = start
+                free = available
+                enough = priority
+                value = points
+            }
+        }
+        picked.insert(name.clone(), best)
+    }
+    for name in purposes {
+        let .Some(window) = picked.lookup(name) else {
+            assert false;
+            return out
+        }
+        out.insert(name.clone(), [window.to_f64() / 100.0, EXCERPT_SECONDS])
+    }
+    out
+}
+
+priv fn require_speech(file: str, passes: Passes) -> Vec<u64> needs { podio.levels.Libm }
+    fails { podio.ffmpeg.Failed } {
+    let voiced = podio.speech.voiced_windows(passes.voice)
+    if voiced.is_empty() {
+        fail podio.ffmpeg.Failed {
+            message: "no speech in $file: there is no voice to measure, and nothing to set a chain against" }
+    }
+    voiced
+}
+
+pub fn profile(file: str, passes: Passes) -> Profile needs { podio.levels.Libm } fails { podio.ffmpeg.Failed } {
+    from_voiced(file, passes, require_speech(file, passes)?)?
+}
+
+priv fn from_voiced(file: str, passes: Passes, voiced: Vec<u64>) -> Profile needs { podio.levels.Libm }
+    fails { podio.ffmpeg.Failed } {
+    let count = passes.full.len()
+    let mismatch = passes.voice.len() != count
+    for band in passes.bands { if band.len() != count { mismatch = true } }
+    if mismatch { fail podio.ffmpeg.Failed { message: "the passes over $file did not read the same windows" } }
+    let distance = distances(voiced, count)
+    let speech_db = podio.speech.mean_level([passes.full[window] for window in voiced])
+    let room_db = percentile([passes.full[window] for window in 0..count if distance[window] > ROOM_WINDOWS &&
+            passes.full[window] > podio.ffmpeg.SILENCE_LIMIT_DB], 0.5)
+    let quiet = room_db ?? passes.floor
+    let soft_db = percentile([passes.full[window] for window in 0..count if distance[window] > 0 &&
+            distance[window] <= podio.speech.JOIN_WINDOWS && passes.full[window] > quiet + 10.0], 0.10)
+    let in_band: Vec<f64> = []
+    for levels in passes.bands { in_band.push(podio.speech.mean_level([levels[window] for window in voiced])) }
+    let tone = Map.new<str, f64>()
+    for band_index in 0..BANDS.len() {
+        if band_index != 3 { tone.insert(BANDS[band_index].clone(), in_band[band_index] - in_band[3]) }
+    }
+    let sibilance = [passes.bands[5][window] for window in 0..count if distance[window] <= podio.speech.JOIN_WINDOWS]
+    let .Some(ess) = percentile(sibilance, 0.99) else {
+        assert false;
+        fail podio.ffmpeg.Failed { message: "no voiced windows" }
+    }
+    Profile {
+        floor_db: passes.floor, speech_db, room_db, soft_db, true_peak_db: passes.peak, tone,
+        ess_db: ess - speech_db, spread_db: spread(passes.full, voiced),
+        excerpts: excerpts(passes, distance, speech_db, ess)
+    }
+}
+
+priv enum Report {
+    Levels(Vec<f64>), Full { levels: Vec<f64>, samples: u64 }, Value(f64),
+    IoError(std.sys.IoError), Error(podio.ffmpeg.Failed)
+}
+
+priv fn read_pass(ffmpeg: podio.ffmpeg.Ffmpeg, source: str, index: u64) -> Report needs { std.sys.Process } {
+    try {
+        if index == 9 {
+            let output = podio.ffmpeg.run_stdout(ffmpeg.analyse(source))?
+            return .Value(podio.ffmpeg.parse_noise_floor(output)?)
+        }
+        if index == 10 {
+            let output = podio.ffmpeg.run(ffmpeg.measure(source))?
+            return .Value(podio.ffmpeg.parse_loudness(output)?.peak)
+        }
+        let cmd = if index < 2 { ffmpeg.speech_levels(source, index == 1) }
+        else { ffmpeg.band_levels(source, LOW[index - 2].to_f64(), HIGH[index - 2].to_f64()) }
+        let output = podio.ffmpeg.run_stdout(cmd)?
+        let levels = podio.ffmpeg.parse_window_levels(output)?
+        if index == 0 { .Full { levels, samples: podio.ffmpeg.parse_window_samples(output)? } } else { .Levels(levels) }
+    } catch {
+        std.sys.IoError { path, kind } => .IoError(std.sys.IoError { path, kind }),
+        podio.ffmpeg.Failed { message } => .Error(podio.ffmpeg.Failed { message })
+    }
+}
+
+pub fn measure(ffmpeg: podio.ffmpeg.Ffmpeg, source: str) -> Profile
+    needs { std.sys.Process, std.tasks.Tasks, podio.levels.Libm } fails { podio.ffmpeg.Failed, std.sys.IoError } {
+    // Each process releases its text as soon as the numbers are read.
+    let reports = std.tasks.for_n_bounded(11, 11) { pass_index => read_pass(ffmpeg, source, pass_index) }
+    let passes = Passes { full: [], voice: [], bands: [], samples: 0, floor: 0.0, peak: 0.0 }
+    let pass_index = 0u64
+    let file = podio.path.file(source)
+    let voiced: Vec<u64> = []
+    for report in move reports {
+        match move report {
+            .Full { levels, samples } => {
+                passes.full = levels;
+                passes.samples = samples
+            },
+            .Levels(levels) => {
+                if pass_index == 1 {
+                    passes.voice = levels
+                    // Silence has no floor or peak either. Voice takes precedence.
+                    voiced = require_speech(file, passes)?
+                } else { passes.bands.push(levels) }
+            },
+            .Value(level) => { if pass_index == 9 { passes.floor = level } else { passes.peak = level } },
+            .IoError(error) => fail error,
+            .Error(error) => fail error
+        }
+        pass_index += 1
+    }
+    from_voiced(file, passes, voiced)?
+}

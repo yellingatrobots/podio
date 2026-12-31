@@ -1,0 +1,138 @@
+namespace podio.bleep
+
+pub const TONE_HZ: f64 = 1000.0
+pub const FADE_SECONDS: f64 = 0.005
+pub const SAMPLE_BYTES: u64 = 4
+
+@derive(std.Json, Copy)
+pub struct Bounds { pub start: f64, pub end: f64 }
+
+@derive(Show)
+pub struct Invalid { pub message: str }
+
+// An edited manifest need not contain the audit fields of a CensorSpan.
+// Its two times also accept strings and booleans, like Python's float().
+priv fn seconds(value: Option<view std.json.Value>) -> Option<f64> {
+    let field = value?
+    if field.as_str() is .Some(text) { return podio.levels.number(text) }
+    if field.as_bool() is .Some(flag) { return .Some(if flag { 1.0 } else { 0.0 }) }
+    field.as_f64()
+}
+
+// Python's JSON reader admits NaN and Infinity. They are unusable as
+// times, just like null; report the number of the offending span.
+priv fn read_json(path: str, source: str) -> std.json.Value fails { Invalid } {
+    let raw = source.clone()
+    let byte_index = 0u64
+    while byte_index <= source.len() {
+        let parsed = try std.json.Value.parse(raw)
+        match move parsed {
+            .Ok(data) => return data,
+            .Err(error) => {
+                let tail = raw[error.at..raw.len()]
+                let length = if tail.starts_with("NaN") { 3u64 } else if tail.starts_with("Infinity") { 8u64 }
+                else if tail.starts_with("-Infinity") { 9u64 } else { 0u64 }
+                if length == 0 {
+                    let pos = error.location(raw)
+                    let why = if error.expected == ":" { "Expecting ':' delimiter" }
+                    else if error.expected == "," { "Expecting ',' delimiter" } else { "Expecting value" }
+                    fail Invalid {
+                        message: "$path: not JSON: $why: line ${pos.line} column ${pos.column} (char ${pos.offset})" }
+                }
+                raw = "${raw[0..error.at]}null${raw[error.at + length..raw.len()]}"
+                byte_index += length
+            }
+        }
+    }
+    fail Invalid { message: "$path: not JSON: too many nonfinite values" }
+}
+
+priv fn read_bounds(span: std.json.Value, path: str, index: u64) -> Bounds fails { Invalid } {
+    let bounds = Bounds {
+        start: seconds(span.get_view("start")) ?? std.f64.NAN,
+        end: seconds(span.get_view("end")) ?? std.f64.NAN
+    }
+    if !bounds.start.is_finite() || !bounds.end.is_finite() {
+        fail Invalid { message: "$path: span $index needs a start and an end, in seconds" }
+    }
+    if bounds.end <= bounds.start {
+        let range = "${podio.text.general(bounds.start)} to ${podio.text.general(bounds.end)}"
+        fail Invalid { message: "$path: span $index ends at or before its start ($range)" }
+    }
+    bounds
+}
+
+pub fn parse_spans(path: str, source: str) -> Vec<Bounds> fails { Invalid } {
+    let data = read_json(path, source)?
+    let .Some(.List(items)) = data.get_view("spans") else {
+        fail Invalid { message: "$path: a manifest has a list of spans under \"spans\"" }
+    }
+    let bounds: Vec<Bounds> = []
+    for span in items.view_of() {
+        bounds.push(read_bounds(span, path, bounds.len() + 1)?)
+    }
+    bounds
+}
+
+@derive(Copy)
+priv struct Frames { first: u64, end: u64, fade: u64 }
+
+pub struct Plan {
+    priv channels: u64
+    priv rate: f64
+    priv angular: f64
+    priv amplitude: f64
+    priv bounds: Vec<Frames>
+}
+
+pub fn plan(spans: Vec<Bounds>, sample_rate: u64, channels: u64, freq: f64, amplitude: i64, fade_seconds: f64) -> Plan {
+    assert channels > 0 && sample_rate > 0 && fade_seconds >= 0.0
+    let rate = sample_rate.to_f64()
+    let fade = (fade_seconds * rate).round_ties_even().to_u64()
+    let bounds: Vec<Frames> = []
+    for span in spans {
+        // Float-to-unsigned conversion clips negative positions to zero.
+        let first = (span.start * rate).round_ties_even().to_u64()
+        let end = (span.end * rate).round_ties_even().to_u64()
+        if end > first { bounds.push(Frames { first, end, fade: std.num.min(fade, (end - first) / 2) }) }
+    }
+    Plan { channels, rate, angular: 2.0 * std.f64.PI * freq, amplitude: amplitude.to_f64(), bounds }
+}
+
+// Both phase and fade count from the span, never from a chunk boundary.
+// A chunk no span touches stays in the decoder's buffer, unchanged.
+pub fn Plan.splice(plan: Plan, mut chunk: [u8], offset: u64) needs { podio.levels.Libm } {
+    let width = SAMPLE_BYTES * plan.channels
+    assert chunk.len() % width == 0
+    let limit = offset + chunk.len() / width
+    for span in plan.bounds {
+        let first = std.num.max(offset, span.first)
+        let end = std.num.min(limit, span.end)
+        for frame in first..end {
+            let seconds = (frame - span.first).to_f64() / plan.rate
+            let tone = (plan.amplitude * podio.levels.Libm.sin(plan.angular * seconds)).to_i32()
+            let distance = std.num.min(frame - span.first, span.end - 1 - frame)
+            let byte_index = (frame - offset) * width
+            if distance < span.fade {
+                let weight = distance.to_f64() / span.fade.to_f64()
+                for channel in 0..plan.channels {
+                    let index = byte_index + channel * SAMPLE_BYTES
+                    let old = std.bytes.load_i32_le(chunk, index).to_f64()
+                    let mixed = old * (1.0 - weight) + tone.to_f64() * weight
+                    std.bytes.store_u32_le_slice(mut chunk, index, mixed.round_ties_even().to_i32().to_u32())
+                }
+            } else {
+                for channel in 0..plan.channels {
+                    let index = byte_index + channel * SAMPLE_BYTES
+                    std.bytes.store_u32_le_slice(mut chunk, index, tone.to_u32())
+                }
+            }
+        }
+    }
+}
+
+pub fn bleep_pcm(samples: Vec<u8>, plan: Plan) -> Vec<u8> needs { podio.levels.Libm } {
+    let out = samples.clone()
+    plan.splice(mut out.view_of_mut(), 0)
+    out
+}

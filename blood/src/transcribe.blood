@@ -1,0 +1,47 @@
+namespace podio.transcribe
+
+pub const BATCH_SIZE: u64 = 16
+
+@derive(Show)
+pub struct Failed { pub message: str }
+
+// The binary is in blood/out; the helper lives alongside that directory.
+// A test can substitute a script without putting torch on the pure path.
+pub struct Adapter { pub tmp: str, python: str, script: Option<str> }
+
+// Snapshot the environment once, before the batch is shared with workers.
+pub fn Adapter.new() -> Adapter needs { std.sys.Env } {
+    Adapter { tmp: std.sys.temp_dir(), python: std.sys.Env.var("PODIO_PYTHON") ?? "python3",
+        script: std.sys.Env.var("PODIO_HEAR") }
+}
+
+priv fn Adapter.helper(adapter: Adapter) -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    if adapter.script is .Some(path) { return path.clone() }
+    let exe = std.sys.Process.self_path()?
+    let root = try { std.path.parent(std.path.parent(exe)?)? } catch {
+        std.NotFound { .. } => fail Failed { message: "cannot find hear.py relative to $exe" }
+    }
+    std.path.join(root, "hear.py")
+}
+
+pub fn Adapter.hear(adapter: Adapter, wav: str, options: podio.detect.Detection,
+    threads: u64) -> Vec<podio.manifest.Word>
+    needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command(adapter.python)
+    cmd.args = [adapter.helper()?, wav.clone(), options.model.clone(), options.asr_device.clone(),
+        options.language.clone(), "$threads", "$BATCH_SIZE"]
+    cmd.stderr = .Inherit
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status != .Code(0) {
+        fail Failed { message: "speech model failed (${output.status})" }
+    }
+    let words = try { std.json.decode<Vec<podio.manifest.Word>>(output.stdout)? } catch {
+        std.json.Bad { .. } => fail Failed { message: "speech model did not return JSON words" }
+    }
+    for word in words {
+        if !word.chars.is_empty() && word.chars.len() != std.text.char_count(word.text) {
+            fail Failed { message: "speech model returned the wrong number of characters for ${word.text}" }
+        }
+    }
+    words
+}

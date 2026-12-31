@@ -1,0 +1,63 @@
+namespace podio.config
+
+test "user directory before shipped, given directory alone, and user write location" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/config/show")?
+        std.sys.Fs.make_dir_all("/shipped")?
+        std.sys.write_text("/config/config.toml", "rigs='show'")?
+        std.sys.write_text("/config/show/alex.toml", "")?
+        std.sys.write_text("/shipped/alex.toml", "")?
+        std.sys.write_text("/shipped/foz.toml", "")?
+        let rigs = find_rigs(.None, "/shipped", "/config")?
+        assert rigs.find("alex")? == "/config/show/alex.toml"
+        assert rigs.find("foz")? == "/shipped/foz.toml"
+        assert rigs.names()?.len() == 2
+        assert rigs_to_write(.None, "/config")? == "/config/show"
+        std.sys.write_text("/config/config.toml", "rigs=3")?
+        assert find_rigs(.Some("/given"), "/shipped", "/config")?.directories.len() == 1
+        assert rigs_to_write(.Some("/given"), "/config")? == "/given"
+    }
+}
+
+test "overrides preserve the order and do not mutate the rig" {
+    let data = parse("x", "stage=[{name='a', f=80},{name='b', enabled=false}]\n[patch.b]\nenabled=true")?
+    let original = specs(data, "x")?
+    let patched = merge_chain(original, table(data, "patch", "x", "patch")?)?
+    assert patched[0].name() == "a" && patched[1].name() == "b"
+    assert patched[1].value().get_bool("enabled") == .Some(true)
+    assert original[1].value().get_bool("enabled") == .Some(false)
+    let empty = merge_chain(original, parse("x", "")?)?
+    assert podio.episode.same(as_array(empty), as_array(original))
+    let extra = merge_chain(original, parse("x", "[a]\nratio=4")?)?
+    assert podio.episode.same(extra[0].value(), parse("x", "name='a'\nf=80\nratio=4")?)
+    assert podio.episode.same(original[0].value(), parse("x", "name='a'\nf=80")?)
+    let .Err(missing) = try merge_chain(original, parse("x", "[deesser]")?) else {
+        assert false;
+        return
+    }
+    assert missing.message.contains("deesser")
+}
+
+test "without XDG use dot config; expand tilde and default to a writable rigs directory before it exists" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let dir = user_config_dir()?
+        assert dir == "/home/me/.config/podio"
+        assert rigs_to_write(.None, dir)? == "$dir/rigs"
+        std.sys.Fs.make_dir_all("$dir/rigs")?
+        std.sys.Fs.make_dir_all("/home/me/show")?
+        std.sys.write_text("$dir/config.toml", "rigs='~/show'")?
+        assert user_rigs(dir)? == .Some("/home/me/show")
+        assert rigs_to_write(.None, dir)? == "/home/me/show"
+    }
+}
+
+test "video before WAV, never outputs" {
+    provide { std.sys.MemFs } {
+        for file in ["josh.wav", "josh.mp4", "josh_prepped.mov", "normalized.wav", "take.WAV"] {
+            std.sys.write_text(file, "")?
+        }
+        let takes = find_takes(".")?
+        assert takes.len() == 2 && takes[0] == "josh.mp4" && takes[1] == "take.WAV"
+    }
+}

@@ -1,0 +1,122 @@
+namespace podio.config
+
+priv const TEST_RIG: str = "stage=[{name='highpass'}, {name='afftdn',enabled=false}]"
+
+test "load the named rig and report missing rigs before rendering" {
+    provide { std.sys.MemFs } {
+        let rigs = podio.rigs.Rigs { directories: ["."] }
+        std.sys.write_text("ian.toml", TEST_RIG)?
+        let take = load_take("ian.mp4", rigs, .None, .None)?
+        assert take.name == "ian" && take.source == "ian.mp4" && take.wordlist.is_none() && take.audio_delay_frames == 0
+        assert take.chain.len() == 2 && take.chain[0].name() == "highpass" && take.chain[1].name() == "afftdn"
+        try {
+            let _ = load_take("DJI_0042.mp4", rigs, .None, .None)?;
+            assert false
+        }
+        catch {
+            Invalid { message } => {
+                assert message.contains("DJI_0042") && message.contains("ian") && message.contains("audio.toml")
+            },
+            _ => ?
+        }
+        try {
+            let _ = load_take("intro.wav", rigs, .Some("jsoh"), .None)?;
+            assert false
+        }
+        catch {
+            Invalid { message } => {
+                assert message.contains("no rig 'jsoh' for intro.wav") && message.contains("ian")
+            },
+            _ => ?
+        }
+    }
+}
+
+test "refuse obsolete settings and invalid stage overrides before rendering" {
+    provide { std.sys.MemFs } {
+        let rigs = podio.rigs.Rigs { directories: ["."] }
+        std.sys.write_text("ian.toml", TEST_RIG)?
+        for(text, problem) in [
+            ("working_level_db=-24.0", "working_level_db"),
+            ("[censor]\nenabled=false", "enabled"),
+            ("[takes.ian]\nfile='ian.wav'", "file"),
+            ("[takes.ian]\nlimiter=true", "limiter"),
+            ("[takes.ian.censor]\nenabled=false", "enabled"),
+            ("[takes.ian.afftdn]\nreduction=14", "audio.toml: [takes.ian]: stage afftdn: unknown setting reduction"),
+            ("[takes.ian.afftdn]\nnoise_floor_db='flor'", "unknown reference 'flor'"),
+            ("[takes.ian.afftdn]\nnoise_floor_db='floor+'", "cannot read 'floor+'"),
+            ("[takes.ian.afftdn]\nreduction_db=200", "reduction_db: Input should be less than or equal to 97"),
+            ("[takes.ian.highpass]\nf=0", "f: Input should be greater than 0")
+        ] {
+            std.sys.write_text("audio.toml", text)?
+            try {
+                let _ = load_take("ian.mp4", rigs, .None, .None)?;
+                assert false
+            }
+            catch {
+                Invalid { message } => { assert message.contains(problem) },
+                _ => ?
+            }
+        }
+    }
+}
+
+test "refuse non-integer delays and invalid stages in the rig itself" {
+    provide { std.sys.MemFs } {
+        let rigs = podio.rigs.Rigs { directories: ["."] }
+        for value in ["4.5", "'4'", "true"] {
+            std.sys.write_text("ian.toml", "audio_delay_frames=$value\n$TEST_RIG")?
+            try {
+                let _ = load_take("ian.mp4", rigs, .None, .None)?;
+                assert false
+            }
+            catch {
+                Invalid { message } => { assert message.contains("audio_delay_frames") },
+                _ => ?
+            }
+        }
+        for(text, problem) in [
+            ("name='deesser'\nintensity=2", "intensity"),
+            ("name='gate'\nthresold_db=-40", "unknown setting thresold_db")
+        ] {
+            std.sys.write_text("ian.toml", "[[stage]]\n$text")?
+            try {
+                let _ = load_take("ian.mp4", rigs, .None, .None)?;
+                assert false
+            }
+            catch {
+                Invalid { message } => { assert message.contains(problem) },
+                _ => ?
+            }
+        }
+    }
+}
+
+test "episode overrides patch the selected rig; beside WAV wins" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rigs")?
+        std.sys.Fs.make_dir_all("/ep")?
+        std.sys.write_text("/rigs/ian.toml", "audio_delay_frames=4\n[[stage]]\nname='highpass'")?
+        std.sys.write_text("/ep/audio.toml", r#"[censor]
+wordlist='all'
+[takes.clip]
+rig='wrong'
+audio_delay_frames=-2
+[takes.clip.censor]
+wordlist='own'
+[takes.clip.highpass]
+f=88"#)?
+        std.sys.write_text("/ep/clip.wav", "")?
+        let rigs = podio.rigs.Rigs { directories: ["/rigs"] }
+        let inherited = load_take("/ep/ian.mov", rigs, .None, .None)?
+        assert inherited.audio_delay_frames == 4 && inherited.wordlist == .Some("/ep/all")
+        let take = load_take("/ep/clip.mov", rigs, .Some("ian"), .None)?
+        assert take.name == "clip" && take.source == "/ep/clip.wav" && take.rig == "ian"
+        assert take.wordlist == .Some("/ep/own") && take.audio_delay_frames == -2
+        assert take.chain[0].value().get_int("f") == .Some(88)
+        let template = episode_template(["/ep/ian.mov", "/ep/clip.wav"], rigs)?
+        assert template.contains("# audio_delay_frames = 4") && template.contains("# f = 80")
+        assert template.contains("# no rig named clip; one of: ian")
+        assert parse("template", template)?.get("takes").is_none()
+    }
+}

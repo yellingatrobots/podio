@@ -1,0 +1,137 @@
+namespace podio.session
+
+// A saved chain is the raw TOML overrides, not the fully populated stages.
+// Keep integer vs float and field order when passing through JSON.
+priv fn as_json(value: toml.Value) -> str {
+    match value {
+        .Array(items) => {
+            let parts = [as_json(item) for item in items]
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Table(entries) => {
+            let parts = ["${std.json.encode(entry.key)}:${as_json(entry.value)}" for entry in entries]
+            "{${std.text.join(parts, ",")}}"
+        },
+        .Bool(flag) => std.json.encode(flag),
+        .Int(integer) => std.json.encode(integer),
+        .Float(decimal) => std.json.encode(decimal),
+        .Str(text) => std.json.encode(text),
+        .DateTime { raw, .. } => std.json.encode(raw)
+    }
+}
+
+pub fn chain_json(chain: Vec<podio.config.Spec>) -> str { as_json(podio.config.as_array(chain)) }
+
+priv fn as_toml(json: std.json.Value) -> toml.Value fails { podio.config.Invalid } {
+    match json {
+        .Number(value) => {
+            if json.as_i64() is .Some(integer) { return .Int(integer) }
+            if json.as_f64() is .Some(decimal) { return .Float(decimal) }
+            fail podio.config.Invalid { message: "invalid setting: ${value.text}" }
+        },
+        .Bool(flag) => .Bool(flag),
+        .Str(text) => .Str(text.clone()),
+        .List(items) => .Array([as_toml(item)? for item in items.view_of()]),
+        .Object { keys, values } => {
+            let entries: Vec<toml.Entry> = []
+            for index in 0..keys.len() {
+                entries.push(toml.Entry { key: keys[index].clone(), value: as_toml(values[index])? })
+            }
+            .Table(entries)
+        },
+        .Null => fail podio.config.Invalid { message: "invalid setting: null" }
+    }
+}
+
+pub fn read_chain(text: str) -> Vec<podio.config.Spec> fails { podio.config.Invalid, std.json.Bad } {
+    let .Array(items) = as_toml(std.json.Value.parse(text)?)? else {
+        fail podio.config.Invalid { message: "not a chain" }
+    }
+    let chain: Vec<podio.config.Spec> = []
+    for item in items {
+        if item.get_str("name").is_none() { fail podio.config.Invalid { message: "not a named stage" } }
+        chain.push(podio.config.Spec.from_table(item))
+    }
+    chain
+}
+
+@derive(std.Json)
+priv struct Stored {
+    version: u64
+    @std.Json(raw) about: str
+    profile: podio.profile.Profile
+    @std.Json(raw) chain: str
+    seed: u64
+    @std.Json(raw) events: str
+}
+
+priv fn event_json(event: Event) -> str {
+    match event {
+        .Heard(words) => "{\"heard\":${std.json.encode(words)}}",
+        .Picked(name) => "{\"lever\":${std.json.encode(name)}}",
+        .Answered(pick) => "{\"answer\":${std.json.encode(pick)}}"
+    }
+}
+
+pub fn to_json(session: Session, about: str) -> str fails { std.json.Bad } {
+    let parts = [event_json(event) for event in session.events]
+    let stored = Stored {
+        version: VERSION, about: about.clone(), profile: session.profile.clone(),
+        chain: chain_json(session.chain), seed: session.seed, events: "[${std.text.join(parts, ",")}]"
+    }
+    "${podio.json.pretty(stored, 2)?}\n"
+}
+
+priv fn check_version(version: u64) fails { podio.config.Invalid } {
+    if version != VERSION {
+        fail podio.config.Invalid { message: "it is of form $version, and this podio reads form $VERSION" }
+    }
+}
+
+priv fn stored_session(text: str) -> Stored fails { std.json.Bad, podio.config.Invalid } {
+    let decoded = try std.json.decode<Stored>(text)
+    match move decoded {
+        .Ok(data) => {
+            check_version(data.version)?
+            data
+        },
+        .Err(problem) => {
+            // With several missing fields, report the first one the original
+            // reader checked. A complete session needs no second inspection.
+            let root = std.json.Cursor.new(text)
+            check_version(root.field("version")?.as_u64()?)?
+            let _ = root.field("profile")?.field("excerpts")?
+            fail problem
+        }
+    }
+}
+
+// Keep the event cursor for byte offsets. On hand edits, heard takes
+// precedence over lever, then answer, irrespective of key order.
+priv fn read_event(item: std.json.Cursor) -> Event fails { std.json.Bad, podio.config.Invalid } {
+    if item.get_field("heard")? is .Some(heard) { return .Heard(heard.decode<Vec<str>>()?) }
+    if item.opt_str("lever")? is .Some(name) { return .Picked(name.clone()) }
+    if item.opt_str("answer")? is .Some(pick) { return .Answered(pick.clone()) }
+    fail podio.config.Invalid { message: "not a session of podio tune (unknown event)" }
+}
+
+priv fn decode(text: str) -> (Session, str) fails { std.json.Bad, podio.config.Invalid } {
+    let data = stored_session(text)?
+    let chain = read_chain(data.chain)?
+    let events: Vec<Event> = []
+    let cursor = std.json.Cursor.new(data.events)
+    while cursor.next_elem()? is .Some(item) { events.push(read_event(item)?) }
+    (Session { profile: data.profile, chain, seed: data.seed, events }, data.about)
+}
+
+pub fn from_json(text: str) -> (Session, str) fails { podio.config.Invalid } {
+    try { decode(text)? } catch {
+        std.json.Bad { field: .Some(key), found: .Missing, .. } => fail podio.config.Invalid {
+            message: "not a session of podio tune (KeyError(${podio.text.repr(key)}))"
+        },
+        std.json.Bad { at: offset, expected, .. } => fail podio.config.Invalid {
+            message: "not a session of podio tune (expected $expected at byte $offset)"
+        },
+        _ => ?
+    }
+}

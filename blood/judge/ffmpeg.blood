@@ -1,0 +1,55 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct CommandCase {
+    src: str, dst: str, chain: str, rate: u64, channels: u64, start: f64, lead: f64, seconds: f64,
+    gain: f64, delay: f64, pad: bool, comment: str, low: f64, high: f64
+}
+
+priv fn commands(line: str) -> str needs { podio.levels.Libm } fails { std.json.Bad } {
+    let input = std.json.decode<CommandCase>(line)?
+    let ffmpeg = podio.ffmpeg.Ffmpeg { exe: "ffmpeg" }
+    let shape = podio.ffmpeg.Shape { rate: input.rate, channels: input.channels }
+    std.json.encode<Vec<Vec<str>>>([
+        ffmpeg.analyse(input.src), ffmpeg.speech_levels(input.src, true), ffmpeg.speech_levels(input.src, false),
+        ffmpeg.band_levels(input.src, input.low, input.high), ffmpeg.render(input.src, input.chain, input.dst),
+        ffmpeg.excerpt(input.src, input.chain, input.dst, start: input.start, lead: input.lead, seconds: input.seconds),
+        ffmpeg.gain(input.src, input.gain, input.dst), ffmpeg.normalize(input.src, input.dst, input.rate),
+        ffmpeg.shape_command(input.src),
+        ffmpeg.decode(input.src), ffmpeg.write_pcm(shape, input.dst), ffmpeg.mux_pcm(input.src, shape, input.dst),
+        ffmpeg.measure(input.src),
+        ffmpeg.level(input.src, input.gain, input.dst), ffmpeg.video(input.src, "audio", input.dst, input.delay,
+            input.pad, input.comment),
+        ffmpeg.tag(input.src, input.dst, input.comment)
+    ])
+}
+
+@derive(std.Json)
+priv struct Reports {
+    @std.Json(raw) noise_floor: str
+    @std.Json(raw) loudness: str
+    @std.Json(raw) frame_rate: str
+    has_picture: bool
+    window_levels: Vec<f64>
+    window_samples: u64
+}
+
+priv fn parsers(output: str) -> str fails { podio.ffmpeg.Failed } {
+    let floor = try { std.json.encode(podio.ffmpeg.parse_noise_floor(output)?) }
+    catch {
+        podio.ffmpeg.Failed { message } => std.json.encode(message)
+    }
+    let loudness = try {
+        let levels = podio.ffmpeg.parse_loudness(output)?
+        std.json.encode<Vec<f64>>([levels.integrated, levels.peak])
+    } catch {
+        podio.ffmpeg.Failed { message } => std.json.encode(message)
+    }
+    let fps = try { std.json.encode(podio.ffmpeg.parse_frame_rate(output)?) }
+    catch {
+        podio.ffmpeg.Failed { message } => std.json.encode(message)
+    }
+    std.json.encode(Reports { noise_floor: floor, loudness, frame_rate: fps,
+        has_picture: podio.ffmpeg.parse_has_picture(output), window_levels: podio.ffmpeg.parse_window_levels(output)?,
+        window_samples: podio.ffmpeg.parse_window_samples(output)? })
+}

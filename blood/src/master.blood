@@ -1,0 +1,57 @@
+namespace podio.master
+
+pub struct Mastered {
+    pub source: podio.ffmpeg.Loudness, pub leveled: podio.deliver.Leveled,
+    pub delivered: podio.ffmpeg.Loudness, pub output: str
+}
+
+pub fn output_path(source: str) -> str { podio.path.sibling(source, "${podio.path.stem(source)}_mastered.mp4") }
+
+// Gain first so the bus compressor sees the same threshold at any export level.
+pub fn bus_chain(lufs: f64, compress: bool) -> str needs { std.sys.Fs, podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError } {
+    let gain = "volume=${podio.text.general(podio.levels.delivery_gain(lufs))}dB"
+    if !compress { return gain }
+    let bus = podio.config.Spec.new()
+    bus.fields.insert("name", .Str("compressor"))
+    bus.fields.insert("threshold_db", .Float(-18.0))
+    bus.fields.insert("ratio", .Float(2.0))
+    bus.fields.insert("attack_ms", .Float(20.0))
+    bus.fields.insert("release_ms", .Float(250.0))
+    let measured = podio.levels.Measured { floor_db: 0.0 }
+    let filter = podio.stages.build_stage(bus)?.filter(measured, ".")?
+    "$gain,$filter"
+}
+
+pub fn master(ffmpeg: podio.ffmpeg.Ffmpeg, source: str, output: str, compress: bool) -> Mastered
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, podio.levels.Libm }
+    fails { std.sys.IoError, podio.config.Invalid, podio.ffmpeg.Failed } {
+    let exported = podio.deliver.measure(ffmpeg, source)?
+    let chain = bus_chain(exported.integrated, compress)?
+    let tmp = podio.path.temporary()?
+    let leveled = try {
+        let bus = podio.path.join(tmp, "bus.wav")
+        let wav = podio.path.join(tmp, "mastered.wav")
+        let mixed = podio.ffmpeg.parse_loudness(podio.ffmpeg.run(ffmpeg.render(source, chain, bus))?)?
+        let result = podio.deliver.level(ffmpeg, bus, mixed, wav)?
+        let partial = podio.ffmpeg.partial(output)
+        try {
+            ffmpeg.encode_video(source, wav, partial, 0.0, "")?
+            podio.ffmpeg.publish(output)?
+        } catch {
+            error => {
+                podio.ffmpeg.discard(partial)?;
+                fail error
+            }
+        }
+        result
+    } catch {
+        error => {
+            std.sys.Fs.remove_tree(tmp)?;
+            fail error
+        }
+    }
+    std.sys.Fs.remove_tree(tmp)?
+    // The encoder can move the peak. Meter what actually goes to publication.
+    Mastered { source: exported, leveled, delivered: podio.deliver.measure(ffmpeg, output)?, output: output.clone() }
+}

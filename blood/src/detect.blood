@@ -1,0 +1,25 @@
+namespace podio.detect
+
+pub struct Detection {
+    pub model: str = "base.en"
+    pub asr_device: str = "cpu"
+    pub language: str = "en"
+    pub inset: f64 = podio.adjust.INSET_SECONDS
+    pub min_confidence: f64 = 0.0
+}
+
+// The model boundary ends at Word. Filtering affects only the edit list,
+// never the audit file, and runs before the inset and merge.
+pub fn detect(audio_path: str, move words: Vec<podio.manifest.Word>, list: podio.wordlist.WordList,
+    options: Detection) -> (podio.manifest.Transcript, podio.manifest.Manifest) needs { std.sys.Clock } {
+    let transcript = podio.manifest.Transcript {
+        audio_path: audio_path.clone(), generated_at: podio.manifest.timestamp(), words
+    }
+    let hits = podio.wordlist.find_spans(transcript.words, list)
+    hits.retain { hit => hit.confidence >= options.min_confidence }
+    let spans = podio.adjust.adjust_spans(move hits, options.inset)
+    let manifest = podio.manifest.Manifest {
+        audio_path: audio_path.clone(), generated_at: podio.manifest.timestamp(), spans
+    }
+    (transcript, manifest)
+}

@@ -1,0 +1,120 @@
+namespace podio.interact
+
+@derive(Show, Copy)
+priv struct Eof {}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+// Read through exactly one newline, including when several answers were
+// piped at once. The next step, or a child player, owns the next line.
+priv fn ask(prompt: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Eof } {
+    std.sys.Stdio.write_out(prompt)?
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut input, 1)? > 0 {
+        if input.view_of()[input.len() - 1] == 10 { break }
+    }
+    if input.is_empty() { fail Eof {} }
+    input.to_str()?.trim().clone()
+}
+
+priv fn run_step(ffmpeg: podio.ffmpeg.Ffmpeg, media: str, opts: podio.tune.Options, name: str,
+    value: Option<str>) -> podio.tune.Outcome
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks, podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed } {
+    let out = podio.tune.step(ffmpeg, media, opts, name, value)?
+    if name != "play" && out is .Active(report) && report.pair.is_some() {
+        return podio.tune.step(ffmpeg, media, opts, "play", .None)?
+    }
+    out
+}
+
+priv fn start(ffmpeg: podio.ffmpeg.Ffmpeg, media: str, opts: podio.tune.Options) -> podio.tune.Outcome
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+    podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed, Eof } {
+    let file = podio.path.file(media)
+    if std.sys.Fs.exists(podio.tune.file(media, podio.tune.SESSION))? {
+        say("going on with the session of $file")?
+        return run_step(ffmpeg, media, opts, "status", .None)?
+    }
+    say("measuring $file")?
+    let begun = podio.tune.begin(ffmpeg, media, opts, false)?
+    say(measured(begun)?)?
+    for index in 0..MOST_ASKED {
+        let words = ask("> ")?
+        try {
+            let opened_session = podio.tune.started(begun, words, opts, podio.tune.seed()?)?
+            return .Active(podio.tune.show(ffmpeg, media, opts, opened_session, true)?)
+        } catch {
+            podio.config.Invalid { message } if index + 1 < MOST_ASKED => say("error: $message")?,
+            _ => ?
+        }
+    }
+    assert false
+    fail Eof {}
+}
+
+priv fn request(report: podio.tune.Report, current: str) -> Option<Key> needs { std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Eof } {
+    let typed = std.text.ascii_lower_str(ask(prompt(current))?)
+    for item in move keys(current) {
+        if item.key != typed { continue }
+        if typed == "l" {
+            let names = std.text.join([name.clone() for name in podio.levers.NAMES], ", ")
+            item.value = .Some(ask("which lever? ($names): ")?)
+        } else if typed.is_empty() { item.value = .Some(report.suggested[0].clone()) }
+        return .Some(item)
+    }
+    say("no key ${podio.text.repr(typed)} here")?
+    .None
+}
+
+pub fn interact(ffmpeg: podio.ffmpeg.Ffmpeg, media: str, opts: podio.tune.Options)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+    podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed } {
+    let later = "stopped: go on later with 'podio tune $media'"
+    try {
+        let outcome = start(ffmpeg, media, opts)?
+        if outcome is .Active(report) { say(opened(report))? }
+        let finishing = false
+        // Each iteration consumes a command. An EOF keeps the session open.
+        loop {
+            let action = match outcome {
+                .Accepted(done) => {
+                    say(ended(wrote: done.wrote.clone(), backup: done.backup.clone(),
+                        rig_written: done.rig_written.clone()))?
+                    return
+                },
+                .Discarded(_) => {
+                    say("discarded: audio.toml is as it was")?;
+                    return
+                },
+                .Active(report) => {
+                    let current = menu(report, finishing)
+                    say(screen(report, current)?)?
+                    request(report, current)?
+                }
+            }
+            let .Some(key) = action else { continue }
+            if key.step == "stop" {
+                say(later)?;
+                return
+            }
+            if key.step == "finish" {
+                finishing = true;
+                continue
+            }
+            try {
+                outcome = run_step(ffmpeg, media, opts, key.step, key.value)?
+                finishing = false
+            } catch {
+                podio.config.Invalid { message } => say("error: $message")?,
+                _ => ?
+            }
+        }
+    } catch {
+        Eof {} => say(later)?,
+        _ => ?
+    }
+}

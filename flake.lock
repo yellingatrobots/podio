@@ -80,12 +80,30 @@
         "type": "github"
       }
     },
+    "reference": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798559328,
+        "narHash": "sha256-ZKWSVMBY2pe8vCxSFkoyEj3G4EK3Y4KQXK/LWTRA6zc=",
+        "owner": "yellingatrobots",
+        "repo": "podio",
+        "rev": "a16e909cde4798e973f914cb7ee6bb069100a78c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "yellingatrobots",
+        "repo": "podio",
+        "rev": "a16e909cde4798e973f914cb7ee6bb069100a78c",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
         "pyproject-build-systems": "pyproject-build-systems",
         "pyproject-nix": "pyproject-nix",
+        "reference": "reference",
         "uv2nix": "uv2nix"
       }
     },

@@ -1,16 +1,16 @@
 """`podio prep`: one file in, one file out, ready for the NLE."""
 
+import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from podio import ffmpeg
-from podio.cli import main
-from podio.manifest import Word
-from podio.prep import threads_each
-from podio.transcribe import THREADS
+from blood.judge.blackbox import main
+from blood.judge.probes import measure as loudness_of
+from blood.judge.probes import run
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
@@ -55,13 +55,6 @@ def make_video(path: Path, seconds: int = 4):
     )
 
 
-def loudness_of(path: Path) -> tuple[float, float]:
-    return ffmpeg.parse_loudness(ffmpeg.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
-         "-af", "ebur128=peak=true", "-f", "null", "-"]
-    ))
-
-
 def streams_of(path: Path) -> list[str]:
     return subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name",
@@ -70,26 +63,13 @@ def streams_of(path: Path) -> list[str]:
     ).stdout.split()
 
 
-class EmptyTranscriber:
-    def __init__(self, **_kwargs):
-        pass
-
-    def transcribe(self, _audio_path):
-        return []
-
-
-class NoTranscriber:
-    def __init__(self, **_kwargs):
-        raise AssertionError("--no-bleep must not load WhisperX")
-
-
 @pytest.fixture
 def episode(tmp_path, monkeypatch):
     rigs = tmp_path / "rigs"
     rigs.mkdir()
     for name in ("ian", "josh"):
         (rigs / f"{name}.toml").write_text(RIG)
-    monkeypatch.setattr("podio.prep.WhisperXTranscriber", EmptyTranscriber)
+    monkeypatch.setenv("PODIO_TEST_WORDS", "[]")
     episode = tmp_path / "ep"
     episode.mkdir()
     return episode
@@ -135,7 +115,7 @@ def test_a_wav_beside_the_video_supplies_the_audio(episode):
 
 
 def test_no_bleep_never_loads_whisperx(episode, monkeypatch):
-    monkeypatch.setattr("podio.prep.WhisperXTranscriber", NoTranscriber)
+    monkeypatch.delenv("PODIO_TEST_WORDS")
     make_take(episode / "ian.wav")
 
     assert prep(episode, "--no-bleep", str(episode / "ian.wav")) == 0
@@ -178,7 +158,6 @@ def test_one_file_failing_does_not_stop_the_others(episode):
 
 
 def test_files_run_in_parallel_processes(episode):
-    # Separate processes do not see the monkeypatched transcriber, hence --no-bleep.
     make_take(episode / "ian.wav")
     make_take(episode / "josh.wav")
 
@@ -188,7 +167,7 @@ def test_files_run_in_parallel_processes(episode):
 
 
 def max_volume_of_head(path: Path, seconds: float) -> float:
-    output = ffmpeg.run(
+    output = run(
         ["ffmpeg", "-hide_banner", "-nostats", "-t", str(seconds), "-i", str(path),
          "-af", "volumedetect", "-f", "null", "-"]
     )
@@ -358,15 +337,14 @@ def test_the_prepped_file_says_whether_it_was_bleeped(episode, capsys):
     make_video(episode / "josh.mp4")
 
     assert prep(episode, "-j", "1", str(episode / "ian.wav"), str(episode / "josh.mp4")) == 0
-    assert comment_of(episode / "ian_prepped.wav").endswith(": 0 span(s) bleeped")
-    assert comment_of(episode / "josh_prepped.mov").endswith(": 0 span(s) bleeped")
+    assert comment_of(episode / "ian_prepped.wav") == "podio 0.9.0: 0 span(s) bleeped"
+    assert comment_of(episode / "josh_prepped.mov") == "podio 0.9.0: 0 span(s) bleeped"
     assert "(0 span(s) bleeped)" in capsys.readouterr().err
 
     assert prep(episode, "--no-bleep", "-j", "1",
                 str(episode / "ian.wav"), str(episode / "josh.mp4")) == 0
-    assert comment_of(episode / "ian_prepped.wav").endswith(": not bleeped")
-    assert comment_of(episode / "josh_prepped.mov").endswith(": not bleeped")
-    assert comment_of(episode / "ian_prepped.wav").startswith("podio ")
+    assert comment_of(episode / "ian_prepped.wav") == "podio 0.9.0: not bleeped"
+    assert comment_of(episode / "josh_prepped.mov") == "podio 0.9.0: not bleeped"
 
 
 def test_a_file_that_fails_leaves_the_earlier_output_and_says_it_is_earlier(
@@ -382,31 +360,18 @@ def test_a_file_that_fails_leaves_the_earlier_output_and_says_it_is_earlier(
     assert "josh_prepped.wav is left from an earlier run" in capsys.readouterr().err
 
 
-def test_files_at_the_same_time_divide_the_threads_and_one_file_has_them_all():
-    assert threads_each(1) == THREADS
-    for files in range(1, 40):
-        assert threads_each(files) >= 1
-        assert files * threads_each(files) <= max(THREADS, files)
-
-
 def test_the_detection_options_reach_the_transcriber_and_the_spans(
     episode, monkeypatch, capsys
 ):
-    heard = {}
-
-    class Recording:
-        def __init__(self, **options):
-            heard.update(options)
-
-        def transcribe(self, _audio_path):
-            # 0.4 confidence: under --min-confidence 0.5, so nothing is bleeped.
-            return [Word(text="fuck", start=1.0, end=1.5, confidence=0.4)]
-
-    monkeypatch.setattr("podio.prep.WhisperXTranscriber", Recording)
+    requests = episode.parent / "requests"
+    monkeypatch.setenv("PODIO_TEST_CALLS", str(requests))
+    monkeypatch.setenv("PODIO_TEST_WORDS", json.dumps([
+        dict(text="fuck", start=1.0, end=1.5, confidence=0.4, chars=[]),
+    ]))
     make_take(episode / "ian.wav")
 
     assert prep(episode, str(episode / "ian.wav"), "--asr-device", "cuda",
                 "--language", "nl", "--min-confidence", "0.5") == 0
-    assert heard == {"model_size": "base.en", "device": "cuda", "language": "nl",
-                     "threads": THREADS}
+    request, = json.loads(requests.read_text())
+    assert request[1:] == ["base.en", "cuda", "nl", str(min(8, os.cpu_count() or 1)), "16"]
     assert "detected 0 span(s)" in capsys.readouterr().err

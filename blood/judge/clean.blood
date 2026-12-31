@@ -1,0 +1,32 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Passes { passes: u64, gain: f64, settled: bool, warning: str }
+
+@derive(std.Json)
+priv struct DeliveryCase { start: f64, reports: Vec<f64> }
+
+priv fn deliver(line: str) -> str fails { std.json.Bad } {
+    let input = std.json.decode<DeliveryCase>(line)?
+    let leveled = podio.deliver.correct(input.start) { _, index =>
+        podio.ffmpeg.Loudness { integrated: input.reports[index], peak: -1.5 }
+    }
+    let warning = if leveled.settled { "" } else { podio.deliver.unsettled(leveled) }
+    std.json.encode(Passes { passes: leveled.passes, gain: leveled.gain_db, settled: leveled.settled, warning })
+}
+
+@derive(std.Json)
+priv struct CleanCase { source: str, rigs: str, work: str, models: str }
+
+priv fn clean(line: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+    podio.levels.Libm }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, podio.config.Invalid, podio.ffmpeg.Failed } {
+    let input = std.json.decode<CleanCase>(line)?
+    let take = podio.config.load_take(input.source, podio.rigs.Rigs { directories: [input.rigs] }, .None, .None)?
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    let dest = "${input.work}/out.wav"
+    let result = podio.clean.process(ffmpeg, take, input.models, input.work, dest)?
+    podio.clean.write_sidecar("${input.work}/audio_analysis.toml", [result])?
+    let measured = podio.deliver.measure(ffmpeg, dest)?
+    std.json.encode<Vec<f64>>([measured.integrated, measured.peak])
+}

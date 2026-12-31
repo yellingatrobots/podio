@@ -1,0 +1,82 @@
+namespace podio.judge
+
+priv fn argument_case(line: str) -> str needs { std.sys.Env } fails { std.json.Bad } {
+    let argv = std.json.decode<Vec<str>>(line)?
+    try {
+        let parsed = podio.cli.parse(argv)?
+        "[0,${arguments(parsed)},\"\"]"
+    } catch {
+        podio.cli.Stop { code, text } => {
+            let message = std.json.encode(text)
+            if code == 0 { "[0,$message,\"\"]" } else { "[$code,\"\",$message]" }
+        }
+    }
+}
+
+priv fn answer(name: str, line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+    std.sys.Stdio, podio.levels.Libm, std.tasks.Tasks, std.sys.Random, std.os.Libc }
+    fails { std.json.Bad, std.sys.IoError, std.Malformed, podio.transcribe.Failed, podio.ffmpeg.Failed,
+    podio.bleep.Invalid, podio.config.Invalid } {
+    match name {
+        "text" => std.json.encode(podio.text.normalize(std.json.decode<str>(line)?)),
+        "manifest" => manifest_case(line)?,
+        "wordlist" => wordlist_case(line)?,
+        "adjust" => adjust_case(line)?,
+        "detect" => detect_case(line)?,
+        "hear" => std.json.encode(podio.transcribe.Adapter.new().hear(std.json.decode<str>(line)?, .{}, 4)?),
+        "levels" => level_case(line)?,
+        "bleep" => pcm(line)?,
+        "load_spans" => load_spans(line)?,
+        "rigs" | "discovery" | "merges" | "values" => configuration(name, line)?,
+        "takes" | "templates" | "stages" => chain_case(name, line)?,
+        "commands" => commands(line)?,
+        "render_command" => render_command(line)?,
+        "parsers" => parsers(std.json.decode<str>(line)?)?,
+        "render" => render_case(line)?,
+        "deliver" => deliver(line)?,
+        "clean" => clean(line)?,
+        "speech" => speech_case(line)?,
+        "profile" => std.json.encode(podio.profile.profile("fake.wav", std.json.decode<podio.profile.Passes>(line)?)?),
+        "profile_file" => profile_file(std.json.decode<str>(line)?)?,
+        "autotune" | "levers" => tuning(name, line)?,
+        "session" => sessions(line)?,
+        "glossary" => glossary()?,
+        "settings" | "proposal" | "read" | "write" => inspect(name, line)?,
+        "measure" => measure_case(std.json.decode<str>(line)?)?,
+        "play" => play_case(std.json.decode<Vec<str>>(line)?)?,
+        "decoder" => decoder_case(),
+        "tune" | "interact" => tune_case(line, name == "interact")?,
+        "guide" => std.json.encode(podio.tune.guide("data")?),
+        "episode" => episode_case(line)?,
+        "pairs" => pairs_case(line)?,
+        "censor" => censor_case(line)?,
+        "prep" => prep_case(line)?,
+        "bus" => bus_case(line)?,
+        "master" => master_case(line)?,
+        "capture" => capture_case(line)?,
+        "arguments" => argument_case(line)?,
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, podio.transcribe.Failed, podio.ffmpeg.Failed,
+    podio.bleep.Invalid, podio.config.Invalid } {
+    let name = std.os.args()[0].clone()
+    let output = std.bytes.Bytes.new()
+    provide { std.sys.Clock.Fixed, podio.levels.Libm, std.tasks.PoolTasks, std.os.Libc } {
+        if name == "drive" {
+            drive(std.os.args())?
+            return
+        }
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        for line in input.lines() {
+            output.push_str(answer(name, line)?)
+            output.push_byte(10)
+        }
+    }
+    std.sys.Stdio.write_out(output.view_of())?
+}

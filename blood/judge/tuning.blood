@@ -1,0 +1,63 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Proposal { chain: str, reasons: Vec<str>, warnings: Vec<str>, changes: Vec<str>, set_by_ear: Vec<str> }
+
+@derive(std.Json)
+priv struct Settings {
+    names: Vec<str>, notes: Vec<str>, snapped: f64, shown: str, why: Option<str>, off: Option<f64>, before: Option<f64>,
+    after: Option<str>
+}
+
+@derive(std.Json)
+priv struct LeverCase {
+    @std.Json(rename: "p") profile: podio.profile.Profile
+    source: str
+    lever: str
+    value: f64
+    words: Vec<str>
+}
+
+@derive(std.Json)
+priv struct AutotuneCase {
+    @std.Json(rename: "p") profile: podio.profile.Profile
+    source: str
+    keep: Vec<str>
+}
+
+priv fn judge_chain(source: str) -> Vec<podio.config.Spec> fails { podio.config.Invalid } {
+    podio.config.specs(podio.config.parse("judge", source)?, "judge")?
+}
+
+priv fn lever_case(input: LeverCase) -> str fails { podio.config.Invalid } {
+    let chain = judge_chain(input.source)?
+    let measured = podio.levels.Measured { floor_db: input.profile.floor_db }
+    let lever = podio.levers.lever(input.lever)?
+    let (names, notes) = podio.levers.suggest(input.words, input.profile, chain)?
+    let why = podio.levers.unusable(lever, chain)?
+    let snapped = lever.snapped(input.value)
+    let before: Option<f64> = .None
+    let after: Option<str> = .None
+    if why.is_none() {
+        before = .Some(lever.read(chain, measured)?)
+        let updated = lever.write(chain, snapped)?
+        after = .Some(podio.config.toml_value(podio.config.as_array(updated)))
+    }
+    std.json.encode(Settings { names, notes, snapped, shown: lever.shown(snapped), why,
+        off: podio.levers.off(lever.name, input.profile), before, after })
+}
+
+priv fn tuning(name: str, line: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, podio.config.Invalid } {
+    if name == "levers" { return lever_case(std.json.decode<LeverCase>(line)?)? }
+    let input = std.json.decode<AutotuneCase>(line)?
+    let chain = judge_chain(input.source)?
+    let measured = podio.levels.Measured { floor_db: input.profile.floor_db }
+    let proposal = podio.autotune.propose(input.profile, chain, input.keep)?
+    let changes = podio.autotune.changes(chain, proposal.chain, measured)?
+    let default_chain = podio.config.rig_chain(podio.rigs.Rigs { directories: ["data/rigs"] }, "default")?
+    let set_by_ear = podio.autotune.set_stages(chain, default_chain)?
+    set_by_ear.sort()
+    std.json.encode(Proposal { chain: podio.config.toml_value(podio.config.as_array(proposal.chain)),
+        reasons: proposal.reasons, warnings: proposal.warnings, changes, set_by_ear })
+}

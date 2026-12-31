@@ -1,39 +1,38 @@
-# Repo tasks: install, test, lint, and a one-shot censor demo. Recipes run in this
-# directory, so episodes are worked on with `podio` itself, not through here.
-#
-# Recipes go through `uv run`, which works the same with or without nix: in
-# the nix dev shell it uses the shell's venv, elsewhere it syncs .venv from
-# uv.lock. Either way podio runs the working tree.
+# Use these tasks in the source directory. Use podio itself in an episode.
+blood := env_var_or_default("BLOOD", "blood")
+podio := env_var_or_default("PODIO", "blood/out/podio")
 
-# How podio is invoked; override with PODIO.
-podio := env_var_or_default("PODIO", "uv run podio")
-
-# Show available tasks
+# Show the tasks
 default:
     @just --list
 
-# For a machine with no nix config of its own. Personal machines get podio
-# from the home-manager module in ~/etc; a profile copy would shadow that one.
-# To just try it, no install needed:
-#   nix run github:yellingatrobots/podio -- devices
-#
-# Put `podio` on your PATH imperatively
+# Build the program from the working tree
+build:
+    cd blood && mkdir -p out && {{blood}} build podio.main --release -o out/podio
+
+# Install the Nix package in your profile
 install:
     nix profile install .
 
-# Run the tests
-test:
-    uv run pytest -q
+_probes: build
+    cd blood && {{blood}} build podio.judge.main --release -o out/judge
 
-# Ruff, with the rules in pyproject.toml. Ruff is in the nix dev shell.
-#
-# Lint the source and the tests
+# Run Blood unit and property tests and exercise the binaries with pytest
+test: _probes
+    cd blood && {{blood}} test --engine native --release
+    cd blood && {{blood}} test --engine native --release --seeds 0:300
+    PODIO_BINARY="$PWD/blood/out/podio" python -m pytest -q
+
+# Compare with a16e909 on generated inputs (no microphone or speech models)
+judge: _probes
+    cd blood && PODIO_BINARY="$PWD/out/podio" python judge/run.py
+
+# Examine the Blood and Python source and the tests
 lint:
-    ruff check src tests
+    cd blood && {{blood}} check && {{blood}} lint
+    ruff check tests blood/hear.py blood/judge
 
-# e.g. `just censor test_audio/profanity.m4a`. Fast model by default.
-#
-# One-shot: detect + render so you can just hear it
-censor audio out="censored.wav" model="base.en":
-    {{podio}} censor "{{audio}}" --out "{{out}}" --model {{model}}
-    @echo "play it: afplay {{out}}"
+# Detect and censor one recording. Example: just censor test_audio/profanity.m4a
+censor audio out="censored.wav" model="base.en": build
+    {{podio}} censor "{{audio}}" --out "{{out}}" --model "{{model}}"
+    @echo "play it: ffplay {{out}}"

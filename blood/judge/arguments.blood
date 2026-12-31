@@ -1,0 +1,42 @@
+namespace podio.judge
+
+// Compare effective command inputs, including typed flags, not just which
+// subcommand accepted the spelling. No command or device is invoked here.
+@derive(std.Json)
+priv struct Arguments {
+    command: str, operands: Vec<str>, switches: Vec<str>, jobs: Option<u64>, frames: i64, freq: f64,
+    model: str, device: str, language: str, minimum: f64, inset: f64, microphone: Option<str>,
+    rig: Option<str>, rigs: Option<str>, save: Option<str>, keep: Option<str>, models: Option<str>, rules: Option<str>,
+    out: Option<str>
+}
+
+priv fn arguments(args: podio.cli.Args) -> str needs { std.sys.Env } {
+    let flags = ["auto", "dry-run", "force", "guide", "no-bleep", "no-compress", "no-play"]
+    let switches = [key.clone() for key in flags if args.has(key)]
+    let models: Option<str> = match args.command {
+        "clean" | "prep" | "tune" => .Some(args.models()),
+        _ => .None
+    }
+    let out: Option<str> = match args.command {
+        "bumper" => .Some(if args.operands.is_empty() { "bumper.wav" } else { args.operands[0].clone() }),
+        "detect" => .Some(args.get("out") ?? "manifest.json"),
+        "bleep" => .Some(args.get("out") ?? "censored.wav"),
+        "normalize" => .Some(args.get("out") ?? "normalized.wav"),
+        "mux" => args.get("out"),
+        _ => args.path("out")
+    }
+    let operands = match args.command {
+        "bumper" => [],
+        "prep" | "clean" | "init" | "censor" | "master" | "speech" => args.files(),
+        _ => args.operands.clone()
+    }
+    std.json.encode(Arguments { command: args.command.clone(), operands, switches, jobs: args.jobs, frames: args.frames,
+        freq: args.freq,
+        model: args.detection.model.clone(), device: args.detection.asr_device.clone(),
+        language: args.detection.language.clone(),
+        minimum: args.detection.min_confidence, inset: args.detection.inset, microphone: args.get("device"),
+        rig: args.get("rig"),
+        rigs: args.path("rigs"), save: args.get("save-rig"), keep: args.path("keep-temp"), models,
+        rules: args.path("wordlist"),
+        out })
+}

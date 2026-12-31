@@ -1,0 +1,79 @@
+namespace podio.manifest
+
+@derive(std.Json)
+pub struct Char {
+    pub text: str
+    pub start: Option<f64>
+    pub end: Option<f64>
+}
+
+@derive(std.Json)
+pub struct Word {
+    pub text: str
+    pub start: f64
+    pub end: f64
+    pub confidence: f64 = 1.0
+    pub chars: Vec<Char> = []
+}
+
+@derive(std.Json)
+pub struct CensorSpan {
+    pub start: f64
+    pub end: f64
+    pub term: str
+    pub source_text: str
+    pub confidence: f64
+    // An inset at a stem's inside edge would let part of the stem through.
+    pub start_inside_word: bool = false
+    pub end_inside_word: bool = false
+}
+
+@derive(std.Json)
+pub struct Manifest {
+    pub version: u64 = 1
+    pub audio_path: str
+    pub generated_at: str
+    pub spans: Vec<CensorSpan> = []
+}
+
+pub fn Manifest.to_json(manifest: Manifest, indent: u64) -> str fails { std.json.Bad } {
+    podio.json.pretty(manifest, indent)?
+}
+
+pub struct Transcript {
+    pub audio_path: str
+    pub generated_at: str
+    pub words: Vec<Word> = []
+    pub version: u64 = 1
+}
+
+// Keep alignment in memory for detection but not in the audit file.
+@derive(std.Json)
+priv struct Heard { text: str, start: f64, end: f64, confidence: f64 }
+
+@derive(std.Json)
+priv struct Audit { version: u64, audio_path: str, generated_at: str, text: str, words: Vec<Heard> }
+
+pub fn Transcript.to_json(transcript: Transcript, indent: u64) -> str fails { std.json.Bad } {
+    let words: Vec<Heard> = []
+    let text = ""
+    for word in transcript.words {
+        assert word.chars.is_empty() || word.chars.len() == std.text.char_count(word.text)
+        if !words.is_empty() { text.push(" ") }
+        text.push(word.text)
+        words.push(Heard { text: word.text.clone(), start: word.start, end: word.end, confidence: word.confidence })
+    }
+    podio.json.pretty(Audit { version: transcript.version, audio_path: transcript.audio_path.clone(),
+        generated_at: transcript.generated_at.clone(), text, words }, indent)?
+}
+
+pub fn timestamp() -> str needs { std.sys.Clock } {
+    let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+    let stamp = utc[0..19].clone()
+    if utc.len() > 20 {
+        let padded = "${utc[20..utc.len() - 1]}000000"
+        if padded[0..6] != "000000" { stamp.push(".${padded[0..6]}") }
+    }
+    stamp.push("+00:00")
+    stamp
+}

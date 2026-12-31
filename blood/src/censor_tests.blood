@@ -1,0 +1,6 @@
+namespace podio.censor
+
+test "the presence of a picture, not the extension, determines the container" {
+    assert output_path("audio.mp4", false) == "audio_censored.wav"
+    assert output_path("a/take.mov", true) == "a/take_censored.mov"
+}

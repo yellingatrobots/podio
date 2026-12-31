@@ -1,0 +1,46 @@
+namespace podio.cli
+
+test "censor, prep and debug detect share detection defaults, not microphone settings" {
+    let defaults = podio.detect.Detection {}
+    let inputs: Vec<Vec<str>> = [["censor", "intro.m4a"], ["prep", "intro.m4a"], ["debug", "detect", "intro.m4a"]]
+    for cmd in inputs {
+        let args = parse(cmd)?
+        assert args.files() == ["intro.m4a"] && args.path("out").is_none()
+        assert args.detection.model == defaults.model && args.detection.language == defaults.language
+        assert args.detection.asr_device == defaults.asr_device &&
+            args.detection.min_confidence == defaults.min_confidence
+        assert args.detection.inset == defaults.inset
+    }
+    assert parse(["debug", "bleep", "a.wav", "m.json"])?.freq == podio.bleep.TONE_HZ
+}
+
+test "all model and batch settings travel with the prep files" {
+    let args = parse(["prep", "a.wav", "b.mp4", "-j2", "--model", "tiny", "--asr-device", "cuda", "--language=de",
+        "--inset", "-0.1", "--min-confidence", ".5", "--keep-temp", "tmp"])?
+    assert args.command == "prep" && args.jobs == .Some(2) && args.operands.len() == 2
+    assert args.detection.model == "tiny" && args.detection.asr_device == "cuda" && args.detection.language == "de"
+    assert args.detection.inset == -0.1 && args.detection.min_confidence == 0.5
+    assert args.path("keep-temp") == .Some("tmp") && !args.has("no-bleep")
+}
+
+test "debug steps are not top-level commands and microphone selection is not ASR" {
+    for old in ["run", "finish", "clean", "detect", "bleep", "mux", "normalize"] {
+        assert (try parse([old.clone(), "a.wav"])).is_err()
+    }
+    for jobs in ["0", "-1", "two"] { assert (try parse(["prep", "-j", jobs.clone(), "ian.wav"])).is_err() }
+    assert (try parse(["speech", "intro.wav", "outro.wav"])).is_err()
+    assert parse(["debug", "detect", "a.wav", "--asr-device", "cuda"])?.detection.asr_device == "cuda"
+    assert (try parse(["debug", "detect", "a.wav", "--device", "cpu"])).is_err()
+    assert parse(["bumper", "--device", "1"])?.get("device") == .Some("1")
+    assert parse(["prep", "--no-bleep", "a.wav"])?.has("no-bleep")
+    let files = parse(["prep", "ian.mp4", "josh.mp4"])?
+    assert files.files() == ["ian.mp4", "josh.mp4"] && files.jobs.is_none() && files.path("keep-temp").is_none()
+    assert !files.has("no-bleep") && files.get("rig").is_none() && files.path("wordlist").is_none()
+    assert parse(["speech", "intro.wav"])?.files() == ["intro.wav"]
+    assert parse(["debug", "clean", "intro.wav"])?.get("rig").is_none()
+    assert parse(["debug", "clean", "--rig", "josh", "intro.wav"])?.get("rig") == .Some("josh")
+    assert parse(["prep", "--rig", "josh", "intro.wav"])?.get("rig") == .Some("josh")
+    let master = parse(["master", "episode.mov"])?
+    assert master.files() == ["episode.mov"] && master.path("out").is_none() && !master.has("no-compress")
+    assert parse(["master", "--no-compress", "e.mov"])?.has("no-compress")
+}

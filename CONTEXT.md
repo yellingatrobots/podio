@@ -208,6 +208,13 @@ The chain a tune session has come to so far, and the lines it would give the
 take in `audio.toml`. Not in effect: prep reads it only once it is accepted.
 _Avoid_: draft, preview, pending, proposal
 
+**Detection**:
+The step that turns a recording into a transcript and a manifest. The speech
+models supply words, confidence and letter times. The wordlist and the rules
+for adjusting spans decide which parts to censor. Detection does not change
+the recording. Speech bounds and profiles do not use the speech models.
+_Avoid_: transcription, bleep, speech bounds
+
 **Wordlist**:
 The configurable set of terms and stems to censor, with an allowlist of whole
 words that must never be censored whatever else matches. A term matches a
@@ -238,9 +245,10 @@ Prep throws it away unless asked to keep its intermediates.
 _Avoid_: EDL, censor list, cuts, spans file
 
 **Transcript**:
-Every word detection heard in a take, with its timing and confidence. The
-auditable record of why the manifest says what it says, and the place to look
-when a word was missed.
+Every word the speech models could time in a take, with its start, end and
+confidence. The auditable record of why the manifest says what it says, and
+the place to look when a word was missed. Letter times are used to find stems
+but are not written to the transcript.
 _Avoid_: captions, subtitles, ASR output
 
 **Tone Level**:

@@ -1,0 +1,17 @@
+namespace podio.path
+
+// Scratch space is always private to the operation, never a predictable
+// working filename next to a recording. Cleanup failures are reported too.
+pub fn temporary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    temporary_in(std.sys.temp_dir())?
+}
+
+pub fn temporary_in(base: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let suffix = try { std.text.to_hex(std.sys.Random.bytes(16)?) }
+    catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, base)
+    }
+    let dir = join(base, "podio_$suffix")
+    std.sys.Fs.create_dir_mode(dir, 448)? // 0700; fail rather than reuse an existing directory
+    dir
+}

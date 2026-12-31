@@ -1,0 +1,224 @@
+namespace podio.cli
+
+@derive(Show)
+pub struct Stop { pub code: u8, pub text: str }
+
+pub struct Args {
+    pub command: str = "podio", pub operands: Vec<str> = [], values: Map<str, str>,
+    pub jobs: Option<u64> = .None, pub frames: i64 = 0, pub freq: f64 = podio.bleep.TONE_HZ,
+    pub detection: podio.detect.Detection
+}
+
+pub fn Args.has(args: Args, key: str) -> bool { args.values.get_view(key).is_some() }
+pub fn Args.get(args: Args, key: str) -> Option<str> { args.values.lookup(key) }
+pub fn Args.path(args: Args, key: str) -> Option<str> { .Some(podio.path.clean(args.get(key)?)) }
+
+priv fn commands() -> Vec<str> { ["prep", "master", "censor", "init", "tune", "devices", "bumper", "speech", "debug"] }
+priv fn steps() -> Vec<str> { ["clean", "detect", "bleep", "mux", "normalize"] }
+
+// Keep the order argparse uses for ambiguous prefixes. All options except
+// switches below take exactly one value; -j is the only short value option.
+priv fn options(cmd: str) -> Vec<str> {
+    let names: Vec<str> = ["--help"]
+    match cmd {
+        "podio" => names.push("--version"),
+        "prep" => names.append_move(["--no-bleep", "--jobs", "--keep-temp"]),
+        "master" => names.append_move(["--out", "--no-compress"]),
+        "censor" | "bleep" => names.append_move(["--out", "--freq"]),
+        "init" => names.append_move(["--rigs", "--force"]),
+        "tune" => names.append_move(["--auto", "--guide", "--no-play", "--save-rig", "--force"]),
+        "bumper" => names.append_move(["--device", "--force"]),
+        "clean" => names.push("--dry-run"),
+        "detect" | "normalize" => names.push("--out"),
+        "mux" => names.append_move(["--out", "--audio-delay-frames"]),
+        _ => ()
+    }
+    if cmd == "prep" || cmd == "clean" || cmd == "tune" { names.append_move(["--rigs", "--rig", "--rnnoise-models"]) }
+    if cmd == "prep" || cmd == "censor" || cmd == "detect" {
+        names.append_move(["--wordlist", "--model", "--asr-device", "--language", "--min-confidence", "--inset"])
+    }
+    names
+}
+
+priv fn switch(name: str) -> bool {
+    match name {
+        "--version" | "--help" | "--no-bleep" | "--no-compress" | "--force" | "--auto" | "--guide" | "--no-play" |
+            "--dry-run" => true,
+        _ => false
+    }
+}
+
+priv fn required(cmd: str) -> Vec<str> {
+    match cmd {
+        "podio" => ["COMMAND"],
+        "debug" => ["STEP"],
+        "init" | "bumper" | "tune" | "devices" => [],
+        "detect" | "normalize" => ["audio"],
+        "bleep" => ["audio", "manifest"],
+        "mux" => ["video", "audio"],
+        _ => ["FILE"]
+    }
+}
+
+priv fn variadic(cmd: str) -> bool { cmd == "prep" || cmd == "init" || cmd == "clean" }
+priv fn limit(cmd: str) -> u64 {
+    if variadic(cmd) { return std.u64.MAX }
+    match cmd {
+        "devices" => 0,
+        "tune" => 3,
+        "bleep" | "mux" => 2,
+        _ => 1
+    }
+}
+
+priv fn usage_error(cmd: str, message: str) -> Stop {
+    let page = help(cmd)
+    let end = page.find("\n\n") ?? page.len()
+    let prog = if cmd == "podio" { "podio" } else if steps().contains(cmd) { "podio debug $cmd" } else { "podio $cmd" }
+    Stop { code: 2, text: "${page[0..end]}\n$prog: error: $message\n" }
+}
+
+priv fn choice(cmd: str, label: str, word: str, allowed: Vec<str>) fails { Stop } {
+    if !allowed.contains(word) {
+        fail usage_error(cmd,
+            "argument $label: invalid choice: ${podio.text.repr(word)} (choose from ${std.text.join(allowed, ", ")})")
+    }
+}
+
+priv fn option_like(text: str) -> bool {
+    if text.len() < 2 || !text.starts_with("-") || text.contains(" ") { return false }
+    // Negative decimal values are arguments, not options.
+    let point = false
+    for index in 1..text.len() {
+        if text.byte(index) == '.' && !point && index + 1 < text.len() { point = true }
+        else if !std.text.is_ascii_digit(text.byte(index)) { return true }
+    }
+    false
+}
+
+priv fn number(text: str) -> Option<i64> {
+    let trimmed = text.trim()
+    for index in 0..trimmed.len() {
+        if trimmed.byte(index) == '_' && (index == 0 || index + 1 == trimmed.len() ||
+            !std.text.is_ascii_digit(trimmed.byte(index - 1)) ||
+            !std.text.is_ascii_digit(trimmed.byte(index + 1))) { return .None }
+    }
+    (try std.num.parse_i64(trimmed.replace("_", ""))).ok()
+}
+
+priv fn Args.set(mut args: Args, option: str, value: str) fails { Stop } {
+    let name = option[2..option.len()]
+    match name {
+        "jobs" => {
+            let .Some(count) = number(value) else {
+                fail usage_error(args.command, "argument -j/--jobs: ${podio.text.repr(value)} is not a whole number")
+            }
+            if count < 1 { fail usage_error(args.command, "argument -j/--jobs: $count is not one or more") }
+            args.jobs = .Some(count.to_u64())
+        },
+        "audio-delay-frames" => {
+            let .Some(frames) = number(value) else {
+                fail usage_error(args.command, "argument $option: invalid int value: ${podio.text.repr(value)}")
+            }
+            args.frames = frames
+        },
+        "freq" | "inset" | "min-confidence" => {
+            let .Some(parsed) = podio.levels.number(value) else {
+                fail usage_error(args.command, "argument $option: invalid float value: ${podio.text.repr(value)}")
+            }
+            if name == "freq" { args.freq = parsed }
+            else if name == "inset" { args.detection.inset = parsed }
+            else { args.detection.min_confidence = parsed }
+        },
+        "model" => { args.detection.model = value.clone() },
+        "language" => { args.detection.language = value.clone() },
+        "asr-device" => { args.detection.asr_device = value.clone() },
+        _ => ()
+    }
+    args.values.insert(name.clone(), value.clone())
+}
+
+priv fn Args.option(mut args: Args, argv: Vec<str>, position: u64, mut extra: Vec<str>) -> u64 fails { Stop } {
+    let raw = argv[position]
+    let equals = raw.find("=") ?? raw.len()
+    let flag = raw[0..equals].clone()
+    let explicit: Option<str> = if equals < raw.len() { .Some(raw[equals + 1..raw.len()].clone()) } else { .None }
+    let names = options(args.command)
+    if flag == "-h" { flag = "--help" }
+    else if args.command == "prep" && flag.starts_with("-j") {
+        if flag.len() > 2 { explicit = .Some(raw[2..raw.len()].clone()) }
+        flag = "--jobs"
+    } else if flag.starts_with("--") && !names.contains(flag) {
+        let matches = [name.clone() for name in names if name.starts_with(flag)]
+        if matches.len() > 1 {
+            fail usage_error(args.command, "ambiguous option: $raw could match ${std.text.join(matches, ", ")}")
+        }
+        if matches.len() == 1 { flag = matches[0].clone() }
+    }
+    if !names.contains(flag) {
+        extra.push(raw.clone());
+        return position + 1
+    }
+    if switch(flag) {
+        if explicit is .Some(provided) {
+            let label = if flag == "--help" { "-h/--help" } else { flag.clone() }
+            fail usage_error(args.command, "argument $label: ignored explicit argument ${podio.text.repr(provided)}")
+        }
+        if flag == "--help" { fail Stop { code: 0, text: help(args.command) } }
+        if flag == "--version" { fail Stop { code: 0, text: "podio ${podio.VERSION}\n" } }
+        args.set(flag, "")?
+        return position + 1
+    }
+    if explicit is .Some(provided) {
+        args.set(flag, provided)?;
+        return position + 1
+    }
+    if position + 1 == argv.len() || option_like(argv[position + 1]) {
+        let label = if flag == "--jobs" { "-j/--jobs" } else { flag.clone() }
+        fail usage_error(args.command, "argument $label: expected one argument")
+    }
+    args.set(flag, argv[position + 1])?
+    position + 2
+}
+
+pub fn parse(argv: Vec<str>) -> Args fails { Stop } {
+    let args = Args { values: Map.new(), detection: .{} }
+    let extra: Vec<str> = []
+    let position = 0u64
+    let literal = false
+    let closed = false
+    while position < argv.len() {
+        let arg = argv[position]
+        if !literal && arg == "--" {
+            literal = true
+            if closed { extra.push(arg.clone()) }
+            position += 1
+            continue
+        }
+        if !literal && option_like(arg) {
+            if variadic(args.command) && !args.operands.is_empty() { closed = true }
+            position = args.option(argv, position, mut extra)?
+            continue
+        }
+        if args.command == "podio" || args.command == "debug" {
+            if args.command == "podio" { choice(args.command, "COMMAND", arg, commands())? }
+            else { choice(args.command, "STEP", arg, steps())? }
+            args.command = arg.clone()
+            literal = false
+        } else if closed || args.operands.len() >= limit(args.command) { extra.push(arg.clone()) }
+        else {
+            if args.command == "tune" && args.operands.len() == 1 {
+                choice(args.command, "STEP", arg, [step.clone() for step in podio.tune.STEPS])?
+            }
+            args.operands.push(arg.clone())
+        }
+        position += 1
+    }
+    let need = required(args.command)
+    if args.operands.len() < need.len() {
+        let missing = std.text.join(need.slice(args.operands.len(), need.len()), ", ")
+        fail usage_error(args.command, "the following arguments are required: $missing")
+    }
+    if !extra.is_empty() { fail usage_error("podio", "unrecognized arguments: ${std.text.join(extra, " ")}") }
+    args
+}

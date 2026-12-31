@@ -1,0 +1,7 @@
+namespace podio
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    provide { podio.levels.Libm, std.tasks.PoolTasks, std.os.Libc, std.sys.Signals.Live } {
+        podio.cli.main(std.os.args())
+    }
+}

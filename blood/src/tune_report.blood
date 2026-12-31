@@ -1,0 +1,113 @@
+namespace podio.tune
+
+@derive(std.Json)
+priv struct Reference { tone: Map<str, f64>, ess_db: f64, spread_db: f64 }
+@derive(std.Json)
+pub struct Measurements {
+    pub floor_db: f64, pub speech_db: f64, pub room_db: Option<f64>, pub soft_db: Option<f64>, pub true_peak_db: f64,
+    pub tone: Map<str, f64>, pub ess_db: f64, pub spread_db: Option<f64>, pub excerpts: Map<str, Vec<f64>>,
+    pub clipped: bool, reference: Reference
+}
+
+pub fn measurements(profile: podio.profile.Profile) -> Measurements {
+    let tone = Map.new<str, f64>()
+    for name in podio.profile.BANDS { if name != "mid" { tone.insert(name.clone(), podio.profile.reference(name)) } }
+    let reference = Reference { tone, ess_db: podio.profile.REFERENCE_ESS_DB,
+        spread_db: podio.profile.REFERENCE_SPREAD_DB }
+    Measurements { floor_db: profile.floor_db, speech_db: profile.speech_db, room_db: profile.room_db,
+        soft_db: profile.soft_db,
+        true_peak_db: profile.true_peak_db,
+        tone: profile.tone.clone(), ess_db: profile.ess_db, spread_db: profile.spread_db,
+        excerpts: profile.excerpts.clone(),
+        clipped: profile.true_peak_db >= 0.0, reference }
+}
+
+@derive(std.Json)
+pub struct Control { pub name: str, pub purpose: str, pub harm: str, pub unit: str, pub between: Vec<f64> }
+@derive(std.Json)
+pub struct Excerpt { pub purpose: str, pub start: f64, pub seconds: f64 }
+@derive(std.Json)
+pub struct Listening { pub first: str, pub second: str, pub excerpt: Excerpt, pub loudness_difference_lu: f64 }
+@derive(std.Json)
+pub struct Told { pub lever: str, pub first: f64, pub second: f64, pub kept: f64, pub unit: str }
+@derive(std.Json)
+pub struct Report {
+    pub version: u64 = 1, pub file: str, pub take: str, pub rig: str, pub state: str, pub heard: Vec<str>,
+    pub notes: Vec<str>,
+    pub lever: Option<Control> = .None, pub pair: Option<Listening> = .None, pub told: Option<Told> = .None,
+    pub suggested: Vec<str>,
+    pub answers: u64, pub answers_left: u64, pub next: Vec<str>, pub measurements: Measurements, pub proposed: Vec<str>,
+    pub warnings: Vec<str>, pub changes: Vec<str>, pub candidate: str
+}
+
+@derive(std.Json)
+pub struct Written { pub wrote: Option<str>, pub backup: Option<str>, pub rig_written: Option<str> }
+@derive(std.Json)
+pub struct Accepted {
+    pub version: u64 = 1, pub file: str, pub take: str, pub rig: str, pub state: str = "accepted",
+    pub wrote: Option<str>,
+    pub backup: Option<str>, pub rig_written: Option<str>, pub changes: Vec<str>, pub next: Vec<str> = []
+}
+@derive(std.Json)
+pub struct Discarded { pub version: u64 = 1, pub file: str, pub take: str, pub state: str = "discarded",
+    pub next: Vec<str> = [] }
+
+pub fn Open.changes(opened_session: Open, chain: Vec<podio.config.Spec>) -> Vec<str> fails { podio.config.Invalid,
+    std.json.Bad } {
+    podio.autotune.changes(podio.session.read_chain(opened_session.about.base)?, chain,
+        floor_db: opened_session.session.profile.floor_db)?
+}
+
+// Values are shown sorted, not in play order. Only an answer may reveal the order.
+pub fn Open.report(opened_session: Open, media: str, pos: podio.session.Position) -> Report
+    fails { podio.config.Invalid, std.json.Bad } {
+    let steps: Vec<str> = if pos.pair.is_some() {
+        ["play", "answer first", "answer second", "answer same", "undo", "lever NAME", "accept", "discard", "status"]
+    } else { ["lever NAME", "undo", "accept", "discard", "status"] }
+    let next = [step.clone() for step in steps if step != "undo" || opened_session.session.events.len() > 1]
+    let report = Report { file: media.clone(), take: opened_session.about.take.clone(),
+        rig: opened_session.about.rig.clone(),
+        state: pos.state.name(),
+        heard: opened_session.session.heard()?, notes: pos.notes.clone(), suggested: pos.left.clone(),
+        answers: pos.answers,
+        answers_left: podio.session.MOST_ANSWERS.saturating_sub(pos.answers), next,
+        measurements: measurements(opened_session.session.profile),
+        proposed: opened_session.about.proposed.clone(), warnings: opened_session.about.warnings.clone(),
+        changes: opened_session.changes(pos.chain)?,
+        candidate: file(media, CANDIDATE) }
+    if pos.told is .Some(told) {
+        report.told = .Some(Told { lever: told.lever.clone(), first: told.first, second: told.second, kept: told.kept,
+            unit: podio.levers.lever(told.lever)?.unit })
+    }
+    let (name, one, other) = match pos.state {
+        .Comparing { lever, gentler, stronger, .. } => (lever.clone(), gentler, stronger),
+        .Confirming { lever, before, after } => (lever.clone(), before, after),
+        _ => return report
+    }
+    let control = podio.levers.lever(name)?
+    let .Some(bounds) = opened_session.session.profile.excerpts.get_view(control.excerpt) else {
+        fail podio.config.Invalid { message: "missing excerpt ${control.excerpt}" }
+    }
+    if bounds.len() != 2 { fail podio.config.Invalid { message: "invalid excerpt ${control.excerpt}" } }
+    report.lever = .Some(Control {
+        name, purpose: control.purpose, harm: control.harm, unit: control.unit,
+        between: [std.f64.min(one, other), std.f64.max(one, other)]
+    })
+    let excerpt = Excerpt { purpose: control.excerpt, start: bounds[0], seconds: bounds[1] }
+    report.pair = .Some(Listening { first: file(media, "first.wav"), second: file(media, "second.wav"), excerpt,
+        loudness_difference_lu: 0.0 })
+    report
+}
+
+pub fn Report.set_difference(mut report: Report, difference: f64) {
+    let .Some(pair) = report.pair else {
+        assert false;
+        return
+    }
+    let result = pair.clone()
+    result.loudness_difference_lu = std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(difference, 2)) ?? {
+        assert false;
+        return
+    }
+    report.pair = .Some(result)
+}

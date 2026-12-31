@@ -1,0 +1,25 @@
+namespace podio.manifest
+
+test "fixed UTC, empty edit list" {
+    provide { std.sys.Clock.Fixed } {
+        let manifest = Manifest { audio_path: "é.wav", generated_at: timestamp() }
+        assert manifest.to_json(2)? == r#"{
+  "version": 1,
+  "audio_path": "\u00e9.wav",
+  "generated_at": "1970-01-01T00:00:00+00:00",
+  "spans": []
+}"#
+    }
+}
+
+test "full text and words without alignments" {
+    let transcript = Transcript { audio_path: "a", generated_at: "b", words: [
+            Word { text: "c", start: 0.00001, end: 0.5, chars: [Char { text: "c", start: .Some(0.00001),
+                        end: .Some(0.5) }] },
+            Word { text: "d", start: 0.5, end: 1.0 }
+        ] }
+    let json = transcript.to_json(2)?
+    assert json.contains(r#""text": "c d""#)
+    assert json.contains("1e-05")
+    assert !json.contains("chars")
+}

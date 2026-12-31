@@ -1,0 +1,60 @@
+namespace podio.adjust
+
+priv fn hit(start: f64, end: f64) -> podio.manifest.CensorSpan {
+    podio.manifest.CensorSpan { start, end, term: "x", source_text: "X!", confidence: 1.0 }
+}
+
+test "inset drops collapsed spans and leaves inside edges alone" {
+    let first = hit(1.0, 1.4)
+    let second = hit(1.4, 1.8)
+    first.end_inside_word = true
+    second.start_inside_word = true
+    second.confidence = 0.6
+    let prefix = adjust_spans([first.clone()], 0.1)
+    let suffix = adjust_spans([second.clone()], 0.1)
+    assert prefix.len() == 1 && prefix[0].start == 1.1 && prefix[0].end == 1.4
+    assert suffix.len() == 1 && suffix[0].start == 1.4 && suffix[0].end == 1.7
+    let spans = adjust_spans([second, hit(0.0, 0.04), first], 0.1)
+    assert spans.len() == 1
+    assert spans[0].start == 1.1 && spans[0].end == 1.7
+    assert !spans[0].start_inside_word && !spans[0].end_inside_word
+    assert spans[0].term == "x x" && spans[0].source_text == "X! X!"
+    assert spans[0].confidence == 0.6
+}
+
+test "overlapping and touching words keep labels in time order and the least confidence" {
+    let first = hit(1.0, 2.0)
+    first.term = "first"
+    first.source_text = "First!"
+    let second = hit(1.5, 2.5)
+    second.confidence = 0.6
+    let out = adjust_spans([second, first, hit(2.5, 3.0), hit(4.0, 5.0)], 0.0)
+    assert out.len() == 2 && out[0].start == 1.0 && out[0].end == 3.0
+    assert out[0].term == "first x x" && out[0].source_text == "First! X! X!" && out[0].confidence == 0.6
+    assert out[1].start == 4.0 && out[1].end == 5.0
+}
+
+test "sorted disjoint union covers exactly the inset intervals"(seed: u64, mut tape: std.Tape) {
+    let input: Vec<podio.manifest.CensorSpan> = []
+    for _ in 0..tape.pick(10) {
+        let start = tape.pick(400).to_f64() / 10.0
+        input.push(hit(start, start + tape.pick(60).to_f64() / 10.0))
+    }
+    let inset = tape.pick(7).to_f64() / 20.0
+    let output = adjust_spans(input.clone(), inset)
+    for index in 0..output.len() {
+        assert output[index].start < output[index].end
+        if index > 0 { assert output[index - 1].end < output[index].start }
+    }
+    for tick in 0u64..1000 {
+        let seconds = tick.to_f64() / 20.0
+        let before = false
+        let after = false
+        for span in input {
+            if span.start + inset < span.end - inset && span.start + inset <= seconds &&
+                seconds <= span.end - inset { before = true }
+        }
+        for span in output { if span.start <= seconds && seconds <= span.end { after = true } }
+        assert before == after
+    }
+}

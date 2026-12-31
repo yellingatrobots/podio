@@ -1,0 +1,75 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct ManifestCase {
+    @std.Json(flatten: true) manifest: podio.manifest.Manifest
+    words: Vec<podio.manifest.Word>
+}
+
+priv fn audit_files(manifest: podio.manifest.Manifest, transcript: podio.manifest.Transcript) -> str
+    fails { std.json.Bad } {
+    std.json.encode<Vec<str>>([manifest.to_json(2)?, transcript.to_json(2)?])
+}
+
+priv fn manifest_case(line: str) -> str fails { std.json.Bad } {
+    let input = std.json.decode<ManifestCase>(line)?
+    let transcript = podio.manifest.Transcript {
+        audio_path: input.manifest.audio_path.clone(),
+        generated_at: input.manifest.generated_at.clone(),
+        words: input.words
+    }
+    audit_files(input.manifest, transcript)?
+}
+
+@derive(std.Json)
+priv struct WordlistCase { words: Vec<podio.manifest.Word>, path: Option<str>, toml: Option<str> }
+
+priv fn wordlist_case(line: str) -> str needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    let input = std.json.decode<WordlistCase>(line)?
+    try {
+        let rules = if input.path is .Some(path) {
+            podio.wordlist.from_file(path)?
+        } else {
+            let .Some(source) = input.toml else {
+                assert false
+                return ""
+            }
+            podio.wordlist.parse(source)?
+        }
+        std.json.encode(podio.wordlist.find_spans(input.words, rules))
+    } catch {
+        podio.wordlist.Invalid { message } => std.json.encode(message),
+        _ => ?
+    }
+}
+
+@derive(std.Json)
+priv struct AdjustCase { spans: Vec<podio.manifest.CensorSpan>, inset: f64 }
+
+priv fn adjust_case(line: str) -> str fails { std.json.Bad } {
+    let input = std.json.decode<AdjustCase>(line)?
+    std.json.encode(podio.adjust.adjust_spans(move input.spans, input.inset))
+}
+
+@derive(std.Json)
+priv struct DetectCase { words: Vec<podio.manifest.Word>, toml: str, inset: f64, minimum: f64 }
+
+priv fn detect_case(line: str) -> str needs { std.sys.Clock } fails { std.json.Bad } {
+    let input = std.json.decode<DetectCase>(line)?
+    let rules = try { podio.wordlist.parse(input.toml)? } catch {
+        podio.wordlist.Invalid { message } => return std.json.encode(message)
+    }
+    let (transcript, manifest) = podio.detect.detect("test.wav", move input.words, rules,
+        inset: input.inset, min_confidence: input.minimum)
+    audit_files(manifest, transcript)?
+}
+
+@derive(std.Json)
+priv struct SpansCase { path: str, source: str }
+
+priv fn load_spans(line: str) -> str fails { std.json.Bad } {
+    let input = std.json.decode<SpansCase>(line)?
+    try { std.json.encode(podio.bleep.parse_spans(input.path, input.source)?) } catch {
+        podio.bleep.Invalid { message } => std.json.encode(message)
+    }
+}

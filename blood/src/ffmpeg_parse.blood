@@ -1,0 +1,132 @@
+namespace podio.ffmpeg
+
+// ametadata prints the same key hundreds of thousands of times. Walk the
+// original bytes once without making one string or regex match per line.
+priv fn digits(output: str, from: u64, decimal: bool) -> u64 {
+    let offset = from
+    while offset < output.len() {
+        let byte = output.byte(offset)
+        if !std.text.is_ascii_digit(byte) && !(decimal && byte == '.') { break }
+        offset += 1
+    }
+    offset
+}
+
+pub fn parse_window_levels(output: str) -> Vec<f64> fails { Failed } {
+    let key = "$RMS="
+    let offset = 0u64
+    let levels: Vec<f64> = []
+    while offset < output.len() {
+        let begin = output.find_from(key, offset) ?? output.len()
+        if begin == output.len() { break }
+        offset = begin + key.len()
+        if output[offset..output.len()].starts_with("-inf") {
+            levels.push(std.f64.NEG_INFINITY);
+            continue
+        }
+        let first = if offset < output.len() && output.byte(offset) == '-' { offset + 1 } else { offset }
+        let last = digits(output, first, true)
+        if last == first { continue }
+        let value = output[offset..last]
+        let level = std.num.parse_f64(value) ?? {
+            fail Failed { message: "could not convert string to float: '$value'" }
+        }
+        levels.push(level)
+        offset = last
+    }
+    levels
+}
+
+pub fn parse_window_samples(output: str) -> u64 fails { Failed } {
+    let key = "$SAMPLES="
+    let offset = 0u64
+    let total = 0u64
+    while offset < output.len() {
+        let begin = output.find_from(key, offset) ?? output.len()
+        if begin == output.len() { break }
+        offset = begin + key.len()
+        let end = digits(output, offset, false)
+        if end == offset { continue }
+        let samples = std.num.parse_u64(output[offset..end]) ?? {
+            fail Failed { message: "invalid sample count from ffmpeg" }
+        }
+        total += samples
+        offset = end
+    }
+    total
+}
+
+pub fn parse_noise_floor(output: str) -> f64 fails { Failed } {
+    let levels = parse_window_levels(output)?
+    levels.retain { v => v > SILENCE_LIMIT_DB }
+    if levels.is_empty() {
+        fail Failed { message: "could not estimate a noise floor; every window was silent or the take is empty" }
+    }
+    levels.sort_unstable_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    levels[(levels.len().to_f64() * 0.05).to_u64()]
+}
+
+@derive(Copy)
+pub struct Loudness { pub integrated: f64, pub peak: f64 }
+
+priv fn summary(text: str, label: str, units: str) -> Option<f64> {
+    if !text.starts_with(label) { return .None }
+    let rest = text[label.len()..text.len()].trim_start_view()
+    let stop = rest.find(units) ?? rest.len()
+    if stop == rest.len() { return .None }
+    let first = if rest.starts_with("-") { 1u64 } else { 0u64 }
+    if digits(rest, first, true) != stop { return .None }
+    (try std.num.parse_f64(rest[0..stop])).ok()
+}
+
+pub fn parse_loudness(output: str) -> Loudness fails { Failed } {
+    let integrated: Option<f64> = .None
+    let peak: Option<f64> = .None
+    // Ignore ebur128's running report, keep the last complete readings.
+    for line in std.text.lines_views(output) {
+        let text = line.trim_start_view()
+        if text.len() == line.len() { continue }
+        if summary(text, "I:", " LUFS") is .Some(loudness) { integrated = .Some(loudness) }
+        if summary(text, "Peak:", " dBFS") is .Some(true_peak) { peak = .Some(true_peak) }
+    }
+    if integrated is .Some(loudness) && peak is .Some(true_peak) {
+        return Loudness { integrated: loudness, peak: true_peak }
+    }
+    fail Failed { message: "ffmpeg reported no loudness summary" }
+}
+
+priv fn video_start(line: str) -> Option<u64> {
+    let stream = line.find("Stream #") ?? line.len()
+    if stream == line.len() { return .None }
+    let start = line.find_from(": Video: ", stream + 8) ?? line.len()
+    if start == line.len() { .None } else { .Some(start + 9) }
+}
+
+pub fn parse_frame_rate(output: str) -> f64 fails { Failed } {
+    for line in std.text.lines_views(output) {
+        let .Some(begin) = video_start(line) else { continue }
+        let offset = begin
+        while offset < line.len() {
+            let comma = line.find_from(", ", offset) ?? line.len()
+            if comma == line.len() { break }
+            offset = comma + 2
+            let end = digits(line, offset, true)
+            if end > offset && line[end..line.len()].starts_with(" fps") {
+                let value = line[offset..end]
+                return std.num.parse_f64(value) ?? {
+                    fail Failed { message: "could not convert string to float: '$value'" }
+                }
+            }
+        }
+    }
+    fail Failed { message: "ffmpeg reported no video stream with a frame rate" }
+}
+
+pub fn parse_has_picture(output: str) -> bool {
+    for line in std.text.lines_views(output) {
+        if video_start(line) is .Some(offset) {
+            if !line[offset..line.len()].contains("(attached pic)") { return true }
+        }
+    }
+    false
+}

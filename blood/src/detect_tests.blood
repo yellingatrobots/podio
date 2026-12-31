@@ -1,0 +1,14 @@
+namespace podio.detect
+
+test "keep threshold ties and leave the transcript intact" {
+    provide { std.sys.Clock.Fixed } {
+        let rules = podio.wordlist.parse("terms=['a','b']")?
+        let (transcript, manifest) = detect("test.wav", [
+            podio.manifest.Word { text: "A", start: 0.0, end: 0.5, confidence: 0.4 },
+            podio.manifest.Word { text: "B", start: 0.4, end: 0.7, confidence: 0.5 },
+        ], rules, min_confidence: 0.5)
+        assert transcript.words.len() == 2
+        assert manifest.spans.len() == 1
+        assert manifest.spans[0].term == "b"
+    }
+}

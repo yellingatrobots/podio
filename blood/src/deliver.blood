@@ -1,0 +1,45 @@
+namespace podio.deliver
+
+pub const MAX_PASSES: u64 = 4
+
+@derive(Copy)
+pub struct Leveled {
+    pub gain_db: f64
+    pub rendered: podio.ffmpeg.Loudness
+    pub settled: bool
+    pub passes: u64
+}
+
+pub fn measure(ffmpeg: podio.ffmpeg.Ffmpeg, path: str) -> podio.ffmpeg.Loudness
+    needs { std.sys.Process } fails { std.sys.IoError, podio.ffmpeg.Failed } {
+    podio.ffmpeg.parse_loudness(podio.ffmpeg.run(ffmpeg.measure(path))?)?
+}
+
+// A pass always starts with the same float source. Correct only for
+// loudness lost to limiting; report rather than discard an unsettled take.
+pub fn correct(start: f64, render: (f64, u64) -> podio.ffmpeg.Loudness fails E) -> Leveled fails E {
+    let gain = podio.levels.delivery_gain(start)
+    let count = 0u64
+    loop {
+        let rendered = render(gain, count)?
+        count += 1
+        let settled = podio.levels.delivery_settled(rendered.integrated)
+        if settled || count == MAX_PASSES { break Leveled { gain_db: gain, rendered, settled, passes: count } }
+        gain += podio.levels.delivery_gain(rendered.integrated)
+    }
+}
+
+pub fn level(ffmpeg: podio.ffmpeg.Ffmpeg, source: str, measured: podio.ffmpeg.Loudness, destination: str) -> Leveled
+    needs { std.sys.Process, podio.levels.Libm } fails { std.sys.IoError, podio.ffmpeg.Failed } {
+    correct(measured.integrated) { gain, _ =>
+        podio.ffmpeg.parse_loudness(podio.ffmpeg.run(ffmpeg.level(source, gain, destination))?)?
+    }?
+}
+
+pub fn unsettled(value: Leveled) -> str {
+    assert !value.settled
+    let loudness = podio.clean.fixed(value.rendered.integrated, 0)
+    let gain = podio.clean.signed(value.gain_db)
+    let target = podio.text.general(podio.levels.TARGET_LUFS)
+    "leveling did not settle in $MAX_PASSES passes: I $loudness LUFS at $gain dB, target $target LUFS"
+}

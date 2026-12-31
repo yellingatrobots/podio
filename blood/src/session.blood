@@ -1,0 +1,149 @@
+namespace podio.session
+
+pub const VERSION: u64 = 1
+pub const MOST_ANSWERS: u64 = 12
+priv const MOST_PAIRS: u64 = 3
+
+pub enum Event { Heard(Vec<str>), Picked(str), Answered(str) }
+pub struct Session { pub profile: podio.profile.Profile, pub chain: Vec<podio.config.Spec>, pub seed: u64,
+    pub events: Vec<Event> }
+pub enum State {
+    Choosing, Comparing { lever: str, lower: f64, upper: f64, gentler: f64, stronger: f64 },
+    Confirming { lever: str, before: f64, after: f64 }, Finished
+}
+@derive(std.Json)
+pub struct Told { pub lever: str, pub first: f64, pub second: f64, pub kept: f64 }
+pub struct Pair { pub first: Vec<podio.config.Spec>, pub second: Vec<podio.config.Spec> }
+pub struct Position {
+    pub state: State, pub chain: Vec<podio.config.Spec>, pub pair: Option<Pair>, pub answers: u64,
+    pub left: Vec<str>, pub notes: Vec<str>, pub told: Option<Told>
+}
+
+pub fn Session.undo(mut session: Session) fails { podio.config.Invalid } {
+    if session.events.len() < 2 { fail podio.config.Invalid { message: "nothing to undo: no lever was picked yet" } }
+    session.events.truncate(session.events.len() - 1)
+}
+
+pub fn answer(pick: str) -> Event fails { podio.config.Invalid } {
+    if pick != "first" && pick != "second" && pick != "same" {
+        fail podio.config.Invalid { message: "an answer is one of first, second, same, not ${podio.text.repr(pick)}" }
+    }
+    .Answered(pick.clone())
+}
+
+pub fn State.name(state: State) -> str {
+    match state {
+        .Choosing => "choosing",
+        .Comparing { .. } => "comparing",
+        .Confirming { .. } => "confirming",
+        .Finished => "finished"
+    }
+}
+
+priv struct Search {
+    lever: podio.levers.Lever, before: f64, lower: f64, upper: f64, pairs: u64 = 0, found: Option<f64> = .None
+}
+
+priv fn picked(name: str, chain: Vec<podio.config.Spec>, measured: podio.levels.Measured) -> Search
+    fails { podio.config.Invalid } {
+    let lever = podio.levers.lever(name)?
+    if podio.levers.unusable(lever, chain)? is .Some(why) { fail podio.config.Invalid { message: why.clone() } }
+    let before = lever.read(chain, measured)?
+    let half = (lever.high() - lever.low()) / 2.0
+    let now = before.clamp(lever.low(), lever.high())
+    let lower = std.f64.max(lever.low(), now - half)
+    let upper = std.f64.min(lever.high(), now + half)
+    Search { lever, before, lower, upper }
+}
+
+priv fn Search.narrow(mut search: Search, kept: f64) {
+    let middle = (search.lower + search.upper) / 2.0
+    if kept < middle { search.upper = middle } else { search.lower = middle }
+    search.pairs += 1
+    if search.upper - search.lower <= search.lever.resolution + podio.levers.SAME || search.pairs == MOST_PAIRS {
+        search.found = .Some(search.lever.snapped((search.lower + search.upper) / 2.0))
+    }
+}
+
+@derive(Copy)
+priv struct Order { first: f64, second: f64, gentler: f64, stronger: f64 }
+priv fn Search.order(search: Search, seed: u64, index: u64) -> Order fails { podio.config.Invalid } {
+    let quarter = (search.upper - search.lower) / 4.0
+    let one = if search.found.is_none() { search.lower + quarter } else { search.before }
+    let other = search.found ?? (search.upper - quarter)
+    let gentler = search.lever.gentler(one, other)
+    let stronger = if one == gentler { other } else { one }
+    if gentler_first(seed, index)? { Order { first: gentler, second: stronger, gentler, stronger } }
+    else { Order { first: stronger, second: gentler, gentler, stronger } }
+}
+
+priv fn Search.state(search: Search, order: Order) -> State {
+    let lever = search.lever.name.clone()
+    if search.found is .Some(after) { return .Confirming { lever, before: search.before, after } }
+    .Comparing {
+        lever, lower: search.lower, upper: search.upper,
+        gentler: order.gentler, stronger: order.stronger
+    }
+}
+
+pub fn Session.heard(session: Session) -> Vec<str> fails { podio.config.Invalid } {
+    if !session.events.is_empty() && session.events[0] is .Heard(words) { return words.clone() }
+    fail podio.config.Invalid { message: "a session starts with what is heard" }
+}
+
+// Only a confirmed answer changes the chain. Replay derives suggestions
+// again at the end: a switch can make a previously unusable lever available.
+pub fn replay(session: Session) -> Position fails { podio.config.Invalid } {
+    let heard = session.heard()?
+    let measured = podio.levels.Measured { floor_db: session.profile.floor_db }
+    let chain = session.chain.clone()
+    let done: Vec<str> = []
+    let answers = 0u64
+    let search: Option<Search> = .None
+    let told: Option<Told> = .None
+    for index in 1..session.events.len() {
+        told = .None
+        match session.events[index] {
+            .Heard(_) => fail podio.config.Invalid { message: "what is heard is said once, at the start" },
+            .Picked(name) => { search = .Some(picked(name, chain, measured)?) },
+            .Answered(pick) => {
+                let _ = answer(pick)?
+                let .Some(current) = search else {
+                    fail podio.config.Invalid { message: "there is no pair to answer: pick a lever first" }
+                }
+                answers += 1
+                let order = current.order(session.seed, index)?
+                let kept = match pick {
+                    "first" => order.first,
+                    "second" => order.second,
+                    _ => order.gentler
+                }
+                let name = current.lever.name.clone()
+                told = .Some(Told { lever: name.clone(), first: order.first, second: order.second, kept })
+                if current.found.is_none() {
+                    let next = current.clone()
+                    next.narrow(kept)
+                    if next.found is .Some(found) && (found - next.before).abs() < podio.levers.SAME {
+                        done.push(name)
+                        search = .None
+                    } else { search = .Some(next) }
+                } else {
+                    if (kept - current.before).abs() >= podio.levers.SAME { chain = current.lever.write(chain, kept)? }
+                    done.push(name)
+                    search = .None
+                }
+            }
+        }
+    }
+    let (suggested, notes) = podio.levers.suggest(heard, session.profile, chain)?
+    let left = [name.clone() for name in suggested if !done.contains(name)]
+    let state: State = if !left.is_empty() && answers < MOST_ANSWERS { .Choosing } else { .Finished }
+    let pair: Option<Pair> = .None
+    if search is .Some(current) {
+        let order = current.order(session.seed, session.events.len())?
+        let lever = current.lever
+        pair = .Some(Pair { first: lever.write(chain, order.first)?, second: lever.write(chain, order.second)? })
+        state = current.state(order)
+    }
+    Position { state, chain, pair, answers, left, notes, told }
+}

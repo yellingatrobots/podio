@@ -9,7 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from podio.profile import EXCERPT_SECONDS, PURPOSES, Profile, measure
+from blood.judge.probes import profile as measure
+
+EXCERPT_SECONDS = 8.0
+PURPOSES = ("room", "typical", "loudest", "ess")
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH"
@@ -77,7 +80,7 @@ def boosted(tmp_path_factory):
     directory = tmp_path_factory.mktemp("boosted")
 
     @functools.cache
-    def profile(frequency: int) -> Profile:
+    def profile(frequency: int):
         return measure(damaged(
             directory / f"{frequency}.wav", f"equalizer=f={frequency}:t=q:w=1:g=8"
         ))

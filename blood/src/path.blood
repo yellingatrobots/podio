@@ -1,0 +1,58 @@
+namespace podio.path
+
+// Keep '..' literal, as pathlib does. Resolving it lexically could jump
+// across a symlink and change the take being read.
+pub fn clean(path: str) -> str {
+    let parts: Vec<str> = []
+    let split = path.split("/")
+    for part in move split { if part != "" && part != "." { parts.push(part) } }
+    let joined = std.text.join(parts, "/")
+    if path.starts_with("/") { "/$joined" } else if joined.is_empty() { "." } else { joined }
+}
+
+pub fn join(directory: str, leaf: str) -> str { clean(std.path.join(directory, leaf)) }
+pub fn parent(path: str) -> str { clean(std.path.parent(path) ?? path.clone()) }
+pub fn file(path: str) -> str { std.path.file_name(path) ?? "" }
+pub fn suffix(path: str) -> str {
+    let ext = std.path.extension(path) ?? ""
+    if ext.is_empty() { "" } else { ".$ext" }
+}
+pub fn stem(path: str) -> str {
+    let name = file(path)
+    name[0..name.len() - suffix(name).len()].clone()
+}
+pub fn sibling(path: str, leaf: str) -> str { join(parent(path), leaf) }
+pub fn with_suffix(path: str, ext: str) -> str { sibling(path, "${stem(path)}$ext") }
+
+pub fn io_message(path: str, kind: std.sys.IoKind) -> str {
+    let reason = match kind {
+        .NotFound => "[Errno 2] No such file or directory",
+        .Denied => "[Errno 13] Permission denied",
+        .Exists => "[Errno 17] File exists",
+        .NotDir => "[Errno 20] Not a directory",
+        .IsDir => "[Errno 21] Is a directory",
+        .Invalid => "[Errno 22] Invalid argument",
+        .NotEmpty => "[Errno 39] Directory not empty",
+        .NotPermitted => "[Errno 1] Operation not permitted",
+        .BrokenPipe => "[Errno 32] Broken pipe",
+        .TimedOut => "operation timed out",
+        .WouldBlock => "operation would block",
+        .UnexpectedEof => "unexpected end of file",
+        .Other { code } => "[Errno $code] I/O error"
+    }
+    "$reason: ${podio.text.repr(path)}"
+}
+
+// Fs.stat is lstat. pathlib follows the last link for is_file/is_dir and
+// for the source stamp used to reject a stale tune session.
+pub fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entry = std.sys.Fs.stat(path)?
+    if entry.kind == .Symlink { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } else { entry }
+}
+
+pub fn is_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { stat(path)?.kind == kind } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => false,
+        _ => ?
+    }
+}

@@ -1,0 +1,119 @@
+namespace podio.tune
+
+pub enum Outcome { Active(Report), Accepted(Accepted), Discarded(Discarded) }
+
+pub fn Outcome.json(out: Outcome) -> str fails { std.json.Bad } {
+    match out {
+        .Active(report) => podio.json.pretty(report, 2)?,
+        .Accepted(report) => podio.json.pretty(report, 2)?,
+        .Discarded(report) => podio.json.pretty(report, 2)?
+    }
+}
+
+priv fn write(media: str, name: str, rig: str, original: Vec<podio.config.Spec>, chain: Vec<podio.config.Spec>,
+    frames: i64, opts: Options) -> Written needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed } {
+    let rig_written: Option<str> = .None
+    if opts.save_rig is .Some(save) {
+        let .Some(dir) = opts.rigs_directory else {
+            fail podio.config.Invalid { message: "no directory to write the rig in" }
+        }
+        rig_written = .Some(podio.episode.rig_path(dir, save, opts.force)?)
+    }
+    let existed = std.sys.Fs.exists(config(media))?
+    let wrote = podio.episode.write_take(podio.path.parent(media), name, rig, original, chain)?
+    if rig_written is .Some(path) { podio.episode.write_rig(path, chain, frames, podio.path.file(media))? }
+    let backup: Option<str> = if existed &&
+        wrote.is_some() { .Some("${config(media)}${podio.episode.BACKUP_SUFFIX}") } else { .None }
+    Written { wrote, backup, rig_written }
+}
+
+pub fn auto(ffmpeg: podio.ffmpeg.Ffmpeg, media: str, opts: Options) -> (Vec<str>, Vec<str>, Written)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, podio.ffmpeg.Failed } {
+    let begun = begin(ffmpeg, media, opts, true)?
+    let offer = begun.proposal(opts.data, !opts.force)?
+    let done = write(media, begun.take.name, begun.take.rig, begun.of_rig, offer.chain, begun.take.audio_delay_frames,
+        opts)?
+    (offer.reasons, offer.warnings, done)
+}
+
+priv fn ended(media: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for leaf in [SESSION, CANDIDATE, podio.pairs.FIRST, podio.pairs.SECOND] { podio.ffmpeg.discard(file(media, leaf))? }
+    let dir = workspace(media)
+    for _ in 0..3 {
+        // Never follow a symlink while removing empty workspace directories.
+        if std.sys.Fs.stat(dir)?.kind != .Dir || !std.sys.Fs.list(dir)?.is_empty() { break }
+        std.sys.Fs.remove(dir)?
+        dir = podio.path.parent(dir)
+    }
+}
+
+priv fn accept(media: str, opened_session: Open, opts: Options) -> Accepted needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let pos = podio.session.replay(opened_session.session)?
+    let about = opened_session.about
+    let done = write(media, about.take, about.rig, opened_session.of_rig, pos.chain, about.audio_delay_frames, opts)?
+    ended(media)?
+    Accepted { file: media.clone(), take: about.take.clone(), rig: about.rig.clone(), wrote: done.wrote,
+        backup: done.backup,
+        rig_written: done.rig_written, changes: opened_session.changes(pos.chain)? }
+}
+
+pub fn show(ffmpeg: podio.ffmpeg.Ffmpeg, media: str, opts: Options, opened_session: Open, keep: bool) -> Report
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks, podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed } {
+    let pos = if keep { opened_session.keep(media)? } else { podio.session.replay(opened_session.session)? }
+    let about = opened_session.about
+    let directory = podio.path.parent(media)
+    let text = podio.episode.take_section(directory, about.take, about.rig, opened_session.of_rig, pos.chain)?
+    if text.is_empty() {
+        text.push("# [takes.${about.take}] has nothing to set: the chain is as the rig ${about.rig} has it.\n")
+    }
+    std.sys.Fs.write_atomic(file(media, CANDIDATE), text)?
+    let report = opened_session.report(media, pos)?
+    if pos.pair is .Some(chains) {
+        let .Some(info) = report.pair else {
+            assert false;
+            return report
+        }
+        let source = podio.path.sibling(media, about.source.name)
+        let measured = podio.levels.Measured { floor_db: opened_session.session.profile.floor_db }
+        let pair = podio.pairs.render(ffmpeg, source, chains, measured, opts.models, info.excerpt.start,
+            info.excerpt.seconds, workspace(media))?
+        report.set_difference(pair.difference_lu)
+    } else {
+        for leaf in [podio.pairs.FIRST, podio.pairs.SECOND] { podio.ffmpeg.discard(file(media, leaf))? }
+    }
+    report
+}
+
+pub fn step(ffmpeg: podio.ffmpeg.Ffmpeg, media: str, opts: Options, name: str, value: Option<str>) -> Outcome
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks, podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed } {
+    validate_step(name, value)?
+    if name == "discard" {
+        if !std.sys.Fs.exists(file(media, SESSION))? {
+            fail podio.config.Invalid { message: "no session of ${podio.path.file(media)} is open: nothing to discard" }
+        }
+        ended(media)?
+        return .Discarded(Discarded { file: media.clone(), take: podio.path.stem(media) })
+    }
+    if name == "start" {
+        none_open(media)?
+        let begun = begin(ffmpeg, media, opts, false)?
+        let opened_session = started(begun, value ?? "", opts, seed()?)?
+        return .Active(show(ffmpeg, media, opts, opened_session, true)?)
+    }
+    let opened_session = opened(media, opts)?
+    if name == "accept" { return .Accepted(accept(media, opened_session, opts)?) }
+    opened_session.apply(name, value)?
+    let report = show(ffmpeg, media, opts, opened_session, name != "status" && name != "play")?
+    if name == "play" {
+        let .Some(pair) = report.pair else {
+            fail podio.config.Invalid { message: "there is no pair to play: pick a lever first" }
+        }
+        if opts.play { ffmpeg.play([pair.first.clone(), pair.second.clone()])? }
+    }
+    .Active(report)
+}

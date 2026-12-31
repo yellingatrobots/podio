@@ -1,0 +1,19 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Discovery { platform: str, installed: str, outputs: Map<str, str>, chosen: Option<str>, force: bool }
+
+priv fn capture_case(line: str) -> str fails { std.json.Bad } {
+    let input = std.json.decode<Discovery>(line)?
+    let ffmpeg = podio.ffmpeg.Ffmpeg { exe: "fake-ffmpeg" }
+    try {
+        let usable = podio.capture.backends(input.platform, input.installed)?
+        let listing = podio.capture.enumerate(usable) { name => input.outputs.lookup(name) ?? "" }?
+        let device = listing.resolve(input.chosen)?
+        let query = podio.capture.list_command(ffmpeg, listing.backend)
+        let args = podio.capture.record_command(ffmpeg, listing.backend, device, "out.wav", input.force)
+        "[${std.json.encode(listing)},${std.json.encode(query)},${std.json.encode(args)}]"
+    } catch {
+        podio.config.Invalid { message } => std.json.encode(message)
+    }
+}

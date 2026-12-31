@@ -1,0 +1,119 @@
+namespace podio.text
+
+// Python 3.12's \w means letters and numbers of Unicode 15, plus underscore.
+// Blood uses a later Unicode and counts Other_Alphabetic (including marks).
+priv fn in_ranges(character: u32, bounds: [u32]) -> bool {
+    let lower = 0u64
+    let upper = bounds.len()
+    while lower < upper {
+        let mid = (lower + upper) / 2
+        if bounds[mid] <= character { lower = mid + 1 } else { upper = mid }
+    }
+    lower % 2 == 1
+}
+
+priv fn word(character: std.text.Char) -> bool {
+    if character < 128 { return character == 95 || std.text.is_ascii_alnum(character.to_u8()) }
+    std.text.is_alphanumeric(character) != in_ranges(character, ALNUM_DELTA)
+}
+
+priv fn cased(character: std.text.Char) -> bool {
+    (std.text.lower_char(character) != std.text.upper_char(character)) != in_ranges(character, CASED_DELTA)
+}
+
+priv fn followed_by_case(text: str, offset: u64) -> bool {
+    for character in text[offset..text.len()].chars() {
+        if !in_ranges(character, IGNORABLE) { return cased(character) }
+    }
+    false
+}
+
+// Full lowercase, not casefold: keep ß, expand dotted I, and distinguish
+// word-final sigma. Character locations below refer to the lowercase string.
+priv fn lower(text: str) -> str {
+    let result = ""
+    let sigma = text.contains("Σ")
+    let after_case = false
+    for(offset, character) in std.text.char_indices(text) {
+        if character == 304 { result.push("i̇") }
+        else if character == 931 && after_case && !followed_by_case(text, offset + 2) { result.push("ς") }
+        else if character >= 128 && in_ranges(character, SIMPLE_ONLY) { std.text.push_char(mut result, character) }
+        else { std.text.push_char(mut result, std.text.lower_char(character)) }
+        if sigma && !in_ranges(character, IGNORABLE) { after_case = cased(character) }
+    }
+    result
+}
+
+pub struct Token {
+    pub norm: str
+    pub leading: u64
+    pub length: u64
+    pub expanded: bool
+}
+
+// Count scalars, not bytes: WhisperX provides one alignment per character.
+pub fn analyze(token: str) -> Token {
+    let lowered = lower(token)
+    let first = lowered.len()
+    let last = 0u64
+    for(offset, character) in std.text.char_indices(lowered) {
+        if word(character) {
+            first = std.num.min(first, offset)
+            last = offset + std.text.decode_char(lowered, offset).len
+        }
+    }
+    let norm = if last == 0 { "" } else { lowered[first..last].clone() }
+    Token { leading: std.text.char_count(lowered[0..first]), length: std.text.char_count(norm),
+        expanded: token.contains("İ"), norm }
+}
+
+pub fn normalize(token: str) -> str { analyze(token).norm }
+
+pub fn float_repr(value: f64) -> str {
+    let digits = ""
+    std.text.push_f64_shortest(mut digits, value)
+    let exponent_at = digits.find("e") ?? digits.len()
+    if exponent_at == digits.len() { return digits }
+    let result = digits[0..exponent_at + 1].clone()
+    let negative = digits.byte(exponent_at + 1) == '-'
+    result.push(if negative { "-" } else { "+" })
+    let start = if negative || digits.byte(exponent_at + 1) == '+' { exponent_at + 2 } else { exponent_at + 1 }
+    if digits.len() == start + 1 { result.push("0") }
+    result.push(digits[start..digits.len()])
+    result
+}
+
+pub fn trim_decimal(text: str) -> str from {} {
+    if !text.contains(".") { return text.clone() }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && text.byte(end - 1) == '.' { end -= 1 }
+    text[0..end].clone()
+}
+
+// Python's :g uses six significant digits, switching to scientific
+// notation when the rounded exponent falls outside [-4, 6).
+pub fn general(value: f64) -> str {
+    if value == 0.0 || !value.is_finite() { return std.text.fmt_f64_fixed_ties_even(value, 0) }
+    let sci = std.text.fmt_f64_sci(value, 5)
+    let exponent_at = sci.find("e") ?? sci.len()
+    assert exponent_at < sci.len()
+    let exponent = std.num.parse_i64(sci[exponent_at + 1..sci.len()]) ?? {
+        assert false;
+        return ""
+    }
+    if exponent < -4 || exponent >= 6 {
+        let result = trim_decimal(sci[0..exponent_at].clone())
+        result.push(sci[exponent_at..sci.len()])
+        return result
+    }
+    trim_decimal(std.text.fmt_f64_fixed_ties_even(value, (5 - exponent).to_u64()))
+}
+
+// Diagnostics in the existing command quote user input with Python repr.
+pub fn repr(text: str) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let escaped = text.replace("\\", "\\\\").replace(quote, "\\$quote").replace("\n", "\\n").replace("\t",
+        "\\t").replace("\r", "\\r")
+    "$quote$escaped$quote"
+}

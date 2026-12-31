@@ -1,0 +1,238 @@
+namespace podio.config
+
+pub const EPISODE_CONFIG: str = "audio.toml"
+
+@derive(Show)
+pub struct Invalid { pub message: str }
+
+// Keep the raw ordered tables for merging and writing. A stage's defaults
+// are not overrides; materialize those only when building that stage.
+pub struct Spec { pub fields: Map<str, toml.Value> }
+
+pub fn Spec.new() -> Spec { Spec { fields: Map.new() } }
+
+pub fn Spec.from_table(data: toml.Value) -> Spec {
+    let .Table(entries) = data else {
+        assert false;
+        return Spec.new()
+    }
+    let spec = Spec.new()
+    for entry in entries { spec.fields.insert(entry.key.clone(), entry.value.clone()) }
+    spec
+}
+
+pub fn Spec.value(spec: Spec) -> toml.Value {
+    let entries: Vec<toml.Entry> = []
+    spec.fields.for_each { key, v => entries.push(toml.Entry { key: key.clone(), value: v.clone() }) }
+    .Table(entries)
+}
+
+pub fn Spec.name(spec: Spec) -> str {
+    let .Some(.Str(name)) = spec.fields.get_view("name") else {
+        assert false;
+        return ""
+    }
+    name.clone()
+}
+
+pub fn as_array(chain: Vec<Spec>) -> toml.Value { .Array([spec.value() for spec in chain]) }
+
+pub fn parse(path: str, source: str) -> toml.Value fails { Invalid } {
+    try { toml.parse(source)? } catch {
+        toml.Error { msg, line, col, offset } => {
+            let location = if offset == source.len() { "end of document" } else { "line $line, column $col" }
+            let reason = match msg {
+                "expected a value" | "unterminated array" => "Invalid value",
+                "expected ']' to close the table header" => "Expected ']' at the end of a table declaration",
+                "expected '=' after a key" => "Expected '=' after a key in a key/value pair",
+                "unterminated string" => "Unterminated string",
+                _ => msg.clone()
+            }
+            let prefix = if path.is_empty() { "" } else { "$path: " }
+            fail Invalid { message: "$prefix$reason (at $location)" }
+        }
+    }
+}
+
+pub fn read(path: str) -> toml.Value needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    parse(path, std.sys.Fs.read_text(path)?)?
+}
+
+pub fn table(data: toml.Value, key: str, path: str, label: str) -> toml.Value fails { Invalid } {
+    let .Some(table_value) = data.get(key) else { return .Table([]) }
+    if !(table_value is .Table(_)) {
+        fail Invalid { message: "$path: $label must be a table, not ${repr(table_value)}" }
+    }
+    table_value
+}
+
+pub fn specs(data: toml.Value, path: str) -> Vec<Spec> fails { Invalid } {
+    let .Some(chain) = data.get("stage") else { return [] }
+    let error = Invalid { message: "$path: stage must be a list of [[stage]] tables" }
+    let .Array(items) = chain else { fail error }
+    let result: Vec<Spec> = []
+    for item in items {
+        if !(item is .Table(_)) { fail error }
+        result.push(Spec.from_table(item))
+    }
+    result
+}
+
+priv fn reject_unknown(data: toml.Value, allowed: Vec<str>, path: str, label: str) fails { Invalid } {
+    let .Table(entries) = data else {
+        assert false;
+        return
+    }
+    let unknown = [entry.key.clone() for entry in entries if !allowed.contains(entry.key)]
+    if unknown.is_empty() { return }
+    unknown.sort()
+    let keys = std.text.join(unknown, ", ")
+    let expected = std.text.join(allowed, ", ")
+    fail Invalid { message: "$path: ${label}unknown setting $keys; expected $expected" }
+}
+
+pub fn merge_chain(chain: Vec<Spec>, overrides: toml.Value) -> Vec<Spec> fails { Invalid } {
+    let .Table(entries) = overrides else {
+        assert false;
+        return []
+    }
+    let names = [stage.name() for stage in chain]
+    let missing = [entry.key.clone() for entry in entries if !names.contains(entry.key)]
+    if !missing.is_empty() {
+        missing.sort()
+        let keys = std.text.join(missing, ", ")
+        let stages = std.text.join(names, ", ")
+        fail Invalid { message: "cannot override $keys: not in this rig's chain ($stages)" }
+    }
+    let result = chain.clone()
+    for spec in mut result {
+        if overrides.get(spec.name()) is .Some(.Table(edits)) {
+            for entry in edits { spec.fields.insert(entry.key.clone(), entry.value.clone()) }
+        }
+    }
+    result
+}
+
+pub fn user_config_dir() -> str needs { std.sys.Env } fails { Invalid } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(path) {
+        if std.path.is_abs(path) { return podio.path.join(path, "podio") }
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Invalid { message: "Could not determine home directory." } }
+    podio.path.join(home, ".config/podio")
+}
+
+priv fn required_name(value: toml.Value, label: str) -> str fails { Invalid } {
+    if value is .Str(name) && !name.is_empty() { return name.clone() }
+    fail Invalid { message: "$label, not ${repr(value)}" }
+}
+
+pub fn user_rigs(config_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    let path = podio.path.join(config_dir, "config.toml")
+    let data: toml.Value = if podio.path.is_kind(path, .File)? { read(path)? } else { .Table([]) }
+    reject_unknown(data, ["rigs"], path, "")?
+    let .Some(value) = data.get("rigs") else {
+        let beside = podio.path.join(config_dir, "rigs")
+        return if podio.path.is_kind(beside, .Dir)? { .Some(beside) } else { .None }
+    }
+    let named = required_name(value, "$path: rigs must be the name of a directory")?
+    let directory = podio.path.join(config_dir, named)
+    if named.starts_with("~") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() || (named != "~" && !named.starts_with("~/")) {
+            fail Invalid { message: "$path: rigs = ${repr(value)} names a home directory that is not there" }
+        }
+        directory = podio.path.clean("$home${named[1..named.len()]}")
+    }
+    if !podio.path.is_kind(directory, .Dir)? {
+        fail Invalid { message: "$path: rigs names $directory, which is not a directory" }
+    }
+    .Some(directory)
+}
+
+pub fn rigs_to_write(given: Option<str>, config_dir: str) -> str needs { std.sys.Env, std.sys.Fs }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    if given is .Some(path) { return path.clone() }
+    user_rigs(config_dir)? ?? podio.path.join(config_dir, "rigs")
+}
+
+pub fn find_rigs(given: Option<str>, shipped: str, config_dir: str) -> podio.rigs.Rigs needs { std.sys.Env, std.sys.Fs }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    if given is .Some(path) { return podio.rigs.Rigs { directories: [path.clone()] } }
+    let directories: Vec<str> = []
+    if user_rigs(config_dir)? is .Some(own) { directories.push(own.clone()) }
+    directories.push(shipped.clone())
+    podio.rigs.Rigs { directories }
+}
+
+priv fn media(name: str) -> bool {
+    let ext = std.text.ascii_lower_str(podio.path.suffix(name))
+    let accepted: Vec<str> = [".wav", ".mp4", ".mov", ".mkv", ".m4v"]
+    if !accepted.contains(ext) { return false }
+    let stem = podio.path.stem(name)
+    if stem == "censored" || stem == "normalized" { return false }
+    for suffix in ["_prepped", "_cleaned", "_muxed", "_mastered", "_censored"] {
+        if stem.ends_with(suffix) { return false }
+    }
+    true
+}
+
+pub fn find_takes(directory: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = [entry.name.clone() for entry in std.sys.Fs.list(directory)? if media(entry.name)]
+    paths.sort()
+    let by_name = Map.new<str, str>()
+    for path in paths {
+        let stem = podio.path.stem(path)
+        if by_name.get_view(stem) is .Some(old) {
+            if !std.text.eq_ignore_ascii_case(podio.path.suffix(old), ".wav") { continue }
+        }
+        by_name.insert(stem, podio.path.join(directory, path))
+    }
+    let keys = by_name.keys_view().to_vec()
+    keys.sort()
+    let result: Vec<str> = []
+    for key in keys {
+        let .Some(path) = by_name.lookup(key) else {
+            assert false;
+            return []
+        }
+        result.push(path)
+    }
+    result
+}
+
+priv fn render(value: toml.Value, python: bool) -> str {
+    match value {
+        .Bool(flag) => if python { if flag { "True" } else { "False" } } else { "$flag" },
+        .Int(integer) => "$integer",
+        .Float(number) => {
+            if !python && number.trunc() == number && number.is_finite() {
+                if number == 0.0 { "0" } else { std.text.fmt_f64_fixed_ties_even(number, 0) }
+            } else { podio.text.float_repr(number) }
+        },
+        .Str(text) => {
+            if python { podio.text.repr(text) } else {
+                let quoted = text.replace("\\", "\\\\").replace("\"", "\\\"")
+                "\"$quoted\""
+            }
+        },
+        .Array(items) => {
+            let parts = [render(item, python) for item in items]
+            let inner = std.text.join(parts, ", ")
+            "[$inner]"
+        },
+        .Table(entries) => {
+            let parts: Vec<str> = []
+            for entry in entries {
+                let item = render(entry.value, python)
+                parts.push(if python { "${podio.text.repr(entry.key)}: $item" } else { "${entry.key} = $item" })
+            }
+            let inner = std.text.join(parts, ", ")
+            if python { "{$inner}" } else { "{ $inner }" }
+        },
+        .DateTime { raw, .. } => raw.clone()
+    }
+}
+
+pub fn toml_value(value: toml.Value) -> str { render(value, false) }
+pub fn repr(value: toml.Value) -> str { render(value, true) }

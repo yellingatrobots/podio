@@ -1,0 +1,125 @@
+namespace podio.interact
+
+pub const MOST_ASKED: u64 = 3
+pub struct Key { pub key: str, pub says: str, pub step: str, pub value: Option<str> = .None }
+
+pub fn keys(menu: str) -> Vec<Key> {
+    let lever = Key { key: "l", says: "another lever", step: "lever" }
+    let undo = Key { key: "u", says: "undo", step: "undo" }
+    let finish = Key { key: "f", says: "finish", step: "finish" }
+    let stop = Key { key: "q", says: "stop, and go on later", step: "stop" }
+    match menu {
+        "pair" => [Key { key: "1", says: "the first is better", step: "answer", value: .Some("first") },
+            Key { key: "2", says: "the second is better", step: "answer", value: .Some("second") },
+            Key { key: "s", says: "cannot tell", step: "answer", value: .Some("same") },
+            Key { key: "r", says: "hear them again", step: "play" }, undo, lever, finish, stop],
+        "choosing" => [Key { key: "", says: "go on with the next lever", step: "lever" }, lever, undo, finish, stop],
+        "end" => [Key { key: "a", says: "accept: write it to audio.toml", step: "accept" },
+            Key { key: "d", says: "discard it", step: "discard" }, lever, undo, stop],
+        _ => {
+            assert false;
+            return []
+        }
+    }
+}
+
+pub fn menu(report: podio.tune.Report, finishing: bool) -> str {
+    if finishing || report.state == "finished" { "end" } else if report.pair.is_some() { "pair" } else { "choosing" }
+}
+
+pub fn prompt(menu: str) -> str {
+    let parts: Vec<str> = []
+    for key in keys(menu) {
+        let label = if key.key.is_empty() { "Enter" } else { key.key.clone() }
+        parts.push("[$label] ${key.says}")
+    }
+    "${std.text.join(parts, "  ")}\n> "
+}
+
+priv fn level(measured: Option<f64>) -> str {
+    if measured is .Some(decibels) { "${podio.clean.fixed(decibels, 0)} dB" } else { "not measured" }
+}
+
+pub fn measured(begun: podio.tune.Begun) -> str fails { podio.config.Invalid } {
+    let profile = begun.profile
+    let room = profile.room_db ?? profile.floor_db
+    let tone = ["$band ${podio.clean.signed(profile.off(band))}" for band in podio.profile.BANDS if band != "mid"]
+    let clipped = if profile.true_peak_db >= 0.0 { " (clipped)" } else { "" }
+    let ess = podio.clean.signed(profile.ess_db - podio.profile.REFERENCE_ESS_DB)
+    let reference = podio.text.general(podio.profile.REFERENCE_SPREAD_DB)
+    let speech = level(.Some(profile.speech_db))
+    let margin = podio.clean.fixed(profile.speech_db - room, 0)
+    let floor = level(.Some(profile.floor_db))
+    let peak = podio.clean.signed(profile.true_peak_db)
+    let spread = "loud phrases ${level(profile.spread_db)} over quiet ones (theirs $reference)"
+    let lines: Vec<str> = [
+        "${podio.path.file(begun.media)}: the take ${begun.take.name}, on the rig ${begun.take.rig}",
+        "  speech $speech, $margin dB over the room; noise floor $floor",
+        "  softest speech ${level(profile.soft_db)}; true peak $peak dBTP$clipped",
+        "  the \"s\" $ess dB from that of the reference voices; $spread",
+        "  tone, in dB from the reference voices: ${std.text.join(tone, ", ")}",
+        "",
+        "What do you hear in it? One word or more, with commas between them:"
+    ]
+    let width = 0u64
+    for word in podio.levers.WORDS { width = std.num.max(width, word.len()) }
+    for word in podio.levers.WORDS {
+        let padded = word.clone()
+        for _ in word.len()..width { padded.push(" ") }
+        lines.push("  $padded  ${podio.levers.complaint(word)?.heard}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn opened(report: podio.tune.Report) -> str {
+    let lines: Vec<str> = []
+    if !report.proposed.is_empty() {
+        lines.push("set from the measures:")
+        for why in report.proposed { lines.push("  $why") }
+    }
+    for warning in report.warnings { lines.push("! $warning") }
+    std.text.join(lines, "\n")
+}
+
+pub fn screen(report: podio.tune.Report, menu: str) -> str fails { podio.config.Invalid } {
+    let lines: Vec<str> = [""]
+    if report.told is .Some(told) {
+        let lever = podio.levers.lever(told.lever)?
+        let first = lever.shown(told.first)
+        let second = lever.shown(told.second)
+        lines.push("${lever.name}: the first was $first, the second $second. Kept: ${lever.shown(told.kept)}")
+    }
+    if menu != "pair" { for note in report.notes { lines.push("note: $note") } }
+    if menu == "end" {
+        lines.push("the changes so far:")
+        if report.changes.is_empty() { lines.push("  none") }
+        for change in report.changes { lines.push("  $change") }
+        lines.push("as audio.toml would have them: ${report.candidate}")
+    } else if menu == "pair" {
+        let .Some(control) = report.lever else {
+            assert false;
+            return ""
+        }
+        let lever = podio.levers.lever(control.name)?
+        let what = if report.state == "confirming" { "the value found against the value it had" } else { "two values" }
+        lines.push("${lever.name}: ${lever.purpose}")
+        lines.push("  too strong: ${lever.harm}")
+        let lower = lever.shown(control.between[0])
+        let upper = lever.shown(control.between[1])
+        lines.push("  pair ${report.answers + 1}, $what: $lower and $upper, in an order that is not told")
+    } else {
+        let lever = podio.levers.lever(report.suggested[0])?
+        lines.push("next: ${lever.name}: ${lever.purpose}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn ended(done: podio.tune.Written) -> str {
+    let lines: Vec<str> = [
+        if done.wrote is .Some(path) { "wrote $path" }
+        else { "audio.toml says this already, and is as it was" }
+    ]
+    if done.backup is .Some(path) { lines.push("the file as it was: $path") }
+    if done.rig_written is .Some(path) { lines.push("wrote the rig $path") }
+    std.text.join(lines, "\n")
+}

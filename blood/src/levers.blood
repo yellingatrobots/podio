@@ -1,0 +1,244 @@
+namespace podio.levers
+
+pub const SAME: f64 = 0.000001
+pub const NOTHING: str = "nothing"
+pub const NAMES: [str; 12] = ["gate_depth", "gate_threshold", "denoise", "lowcut", "boom", "mud", "box", "nasal",
+    "presence", "air", "compression", "deess"]
+pub const WORDS: [str; 12] = ["muddy", "boxy", "nasal", "dull", "hissy", "harsh_s", "boomy", "uneven", "choppy",
+    "noisy_pauses", "echoey", NOTHING]
+
+pub struct Lever {
+    pub name: str, pub purpose: str, pub harm: str, pub stage: str, pub unit: str = "dB",
+    pub gentle: f64 = 0.0, pub strong: f64, pub rest: f64 = 0.0, pub resolution: f64,
+    pub step: f64, pub excerpt: str, pub switches: bool = true, key: str
+}
+
+priv fn equalizer(name: str, purpose: str, harm: str) -> Lever {
+    let air = name == "air"
+    Lever {
+        name: name.clone(), purpose: purpose.clone(), harm: harm.clone(), stage: "eq", key: "bands",
+        gentle: if air { -8.0 } else { 0.0 },
+        strong: if air { 4.0 } else if name == "presence" { 6.0 } else { -8.0 },
+        resolution: if air { 2.0 } else { 1.0 },
+        step: podio.autotune.EQ_STEP_DB, excerpt: "typical"
+    }
+}
+
+pub fn lever(name: str) -> Lever fails { podio.config.Invalid } {
+    match name {
+        "gate_depth" => Lever { name: name.clone(), stage: "gate", key: "range_db", strong: -30.0, resolution: 4.0,
+            step: 1.0, excerpt: "room",
+            purpose: "how far the room is turned down between the words",
+            harm: "the room comes and goes with the voice, and that is heard more than a steady room" },
+        "gate_threshold" => Lever { name: name.clone(), stage: "gate", key: "threshold_db", switches: false,
+            unit: "dB over the noise floor",
+            gentle: 6.0, strong: 30.0, rest: 6.0, resolution: 3.0, step: 1.0, excerpt: "room",
+            purpose: "how loud a sound must be for the gate to let it through, over the noise floor",
+            harm: "soft words and the ends of words are cut off" },
+        "denoise" => Lever { name: name.clone(), stage: "afftdn", key: "reduction_db", strong: 24.0, resolution: 3.0,
+            step: 1.0, excerpt: "room",
+            purpose: "how much of a steady noise is taken off: a fan, a hiss",
+            harm: "the voice sounds as if under water, and soft consonants go" },
+        "lowcut" => Lever { name: name.clone(), stage: "highpass", key: "f", unit: "Hz", switches: false,
+            gentle: 60.0, strong: 140.0, rest: 60.0, resolution: 10.0, step: 5.0, excerpt: "typical",
+            purpose: "the frequency under which the rumble is cut off",
+            harm: "the voice is thin, with no chest in it" },
+        "boom" => equalizer(name, "less of the boom of a voice close to the microphone",
+            "the voice is small and has no weight"),
+        "mud" => equalizer(name, "less of the thick low part that makes words hard to follow",
+            "the voice is hollow and thin"),
+        "box" => equalizer(name, "less of the sound of a voice in a cardboard box",
+            "the voice is scooped out and far away"),
+        "nasal" => equalizer(name, "less of the honk of a voice that speaks through the nose",
+            "the voice is dull and the vowels are not clear"),
+        "presence" => equalizer(name, "more of what makes the words clear and near",
+            "the voice is hard, and tires the ear"),
+        "air" => equalizer(name,
+            "more or less of the highest part: the breath of a voice, and the hiss of a microphone",
+            "turned up, hiss and a sharp \"s\"; turned down, a voice under a blanket"),
+        "compression" => Lever { name: name.clone(), stage: "compressor", key: "ratio", unit: ": 1", gentle: 1.0,
+            strong: 6.0, rest: 1.0,
+            resolution: 1.0, step: 0.5, excerpt: "loudest",
+            purpose: "how much the loud phrases are brought down to the quiet ones: the ratio of the compressor",
+            harm: "the voice is flat, and the room and the breaths come up between the words" },
+        "deess" => Lever { name: name.clone(), stage: "deesser", key: "intensity", unit: "", strong: 1.0,
+            resolution: 0.125, step: 0.05, excerpt: "ess",
+            purpose: "how hard a sharp \"s\" is held back", harm: "an \"s\" turns to a lisp" },
+        _ => {
+            let names = std.text.join([option.clone() for option in NAMES], ", ")
+            fail podio.config.Invalid { message: "no lever ${podio.text.repr(name)}; the levers are: $names" }
+        }
+    }
+}
+
+pub fn Lever.low(lever: Lever) -> f64 { std.f64.min(lever.gentle, lever.strong) }
+pub fn Lever.high(lever: Lever) -> f64 { std.f64.max(lever.gentle, lever.strong) }
+pub fn Lever.gentler(lever: Lever, one: f64, other: f64) -> f64 {
+    if (one - lever.rest).abs() <= (other - lever.rest).abs() { one } else { other }
+}
+pub fn Lever.snapped(lever: Lever, value: f64) -> f64 {
+    let steps = ((value - lever.rest) / lever.step).round_ties_even()
+    let snapped = ((lever.rest + steps * lever.step) * 1000000.0).round_ties_even() / 1000000.0
+    snapped.clamp(lever.low(), lever.high())
+}
+pub fn Lever.shown(lever: Lever, value: f64) -> str { "${podio.text.general(value)} ${lever.unit}".trim().clone() }
+priv fn Lever.frequency(lever: Lever) -> f64 {
+    if lever.name == "nasal" { 1200.0 } else { podio.autotune.centre(lever.name) }
+}
+
+pub fn Lever.read(lever: Lever, chain: Vec<podio.config.Spec>, measured: podio.levels.Measured) -> f64
+    fails { podio.config.Invalid } {
+    for spec in chain {
+        if spec.name() != lever.stage { continue }
+        let settings = podio.stages.build_stage(spec)?.settings
+        if lever.switches && !podio.stages.flag(settings, "enabled") { return lever.rest }
+        if lever.stage == "eq" {
+            for band in podio.autotune.bands(settings) {
+                if podio.stages.num(band, "f") == lever.frequency() { return podio.stages.num(band, "gain_db") }
+            }
+            return 0.0
+        }
+        if lever.name == "gate_threshold" {
+            return podio.stages.decibels(settings, lever.key, measured) - measured.floor_db
+        }
+        return podio.stages.num(settings, lever.key)
+    }
+    fail podio.config.Invalid { message: "the chain has no ${lever.stage} stage" }
+}
+
+priv fn Lever.put(lever: Lever, settings: podio.config.Spec, value: f64, mut changed: podio.config.Spec) {
+    let off = (value - lever.rest).abs() < SAME
+    if lever.stage == "eq" {
+        let others: Vec<toml.Value> = []
+        let width: Option<f64> = .None
+        for band in podio.autotune.bands(settings) {
+            if podio.stages.num(band, "f") != lever.frequency() { others.push(band.value()) }
+            else if width.is_none() { width = .Some(podio.stages.num(band, "width")) }
+        }
+        if !off {
+            others.push(podio.autotune.band(lever.frequency(), width ?? podio.autotune.EQ_WIDTH, value))
+            changed.fields.insert("enabled", .Bool(true))
+        }
+        changed.fields.insert("bands", .Array(others.clone()))
+        if others.is_empty() { changed.fields.insert("enabled", .Bool(false)) }
+        return
+    }
+    if lever.switches {
+        changed.fields.insert("enabled", .Bool(!off))
+        if off { return }
+        if lever.name == "denoise" && !podio.stages.flag(settings, "enabled") {
+            for(key, setting) in podio.autotune.denoiser_on().fields.entries() {
+                changed.fields.insert(key.clone(), setting.clone())
+            }
+        }
+    }
+    if lever.name == "gate_threshold" {
+        changed.fields.insert(lever.key.clone(), .Str("floor+${podio.text.general(value)}"))
+    } else { changed.fields.insert(lever.key.clone(), .Float(value)) }
+}
+
+pub fn Lever.write(lever: Lever, chain: Vec<podio.config.Spec>, value: f64) -> Vec<podio.config.Spec>
+    fails { podio.config.Invalid } {
+    let out = chain.clone()
+    for index in 0..out.len() {
+        if chain[index].name() == lever.stage {
+            let stage = podio.stages.build_stage(chain[index])?
+            lever.put(stage.settings, value, mut out[index])
+        }
+        let _ = podio.stages.build_stage(out[index])?
+    }
+    out
+}
+
+pub fn unusable(requested: Lever, chain: Vec<podio.config.Spec>) -> Option<str> fails { podio.config.Invalid } {
+    for spec in chain {
+        if spec.name() != requested.stage { continue }
+        if requested.switches || podio.stages.flag(podio.stages.build_stage(spec)?.settings, "enabled") { return .None }
+        let how = for name in NAMES {
+            let other = lever(name)?
+            if other.stage == requested.stage && other.switches { break "set $name first" }
+        } else { "switch it on in audio.toml first" }
+        return .Some("the ${requested.stage} is off, and ${requested.name} does not switch it on: $how")
+    }
+    .Some("the chain has no ${requested.stage} stage")
+}
+
+pub struct Complaint { pub heard: str, pub levers: Vec<str> = [], pub instead: str = "" }
+
+pub fn complaint(word: str) -> Complaint fails { podio.config.Invalid } {
+    match word {
+        "muddy" => Complaint { heard: "thick and woolly, the words hard to follow", levers: ["mud", "box"] },
+        "boxy" => Complaint { heard: "as if spoken into a cardboard box", levers: ["box"] },
+        "nasal" => Complaint { heard: "honking, as if spoken through the nose", levers: ["nasal"] },
+        "dull" => Complaint { heard: "far away, under a blanket", levers: ["presence", "air"] },
+        "hissy" => Complaint { heard: "a steady hiss behind the voice", levers: ["denoise", "air"] },
+        "harsh_s" => Complaint { heard: "each \"s\" is sharp and whistles", levers: ["deess"] },
+        "boomy" => Complaint { heard: "too much bass, the voice booms", levers: ["lowcut", "boom"] },
+        "uneven" => Complaint { heard: "some phrases are much louder than others", levers: ["compression"] },
+        "choppy" => Complaint { heard: "words or their ends are cut off", levers: ["gate_threshold", "gate_depth"] },
+        "noisy_pauses" => Complaint { heard: "the room is heard between the words", levers: ["gate_depth",
+                "gate_threshold"] },
+        "echoey" => {
+            let advice = "record nearer to the microphone, or in a room with more soft things in it"
+            Complaint {
+                heard: "the room is heard around the voice",
+                instead: "no stage takes the echo of a room off a voice: $advice"
+            }
+        },
+        "nothing" => Complaint { heard: "nothing is wrong that you have a word for" },
+        _ => {
+            let words = std.text.join([option.clone() for option in WORDS], ", ")
+            fail podio.config.Invalid {
+                message: "no word ${podio.text.repr(word)} for what is heard; the words are: $words"
+            }
+        }
+    }
+}
+
+pub fn off(name: str, profile: podio.profile.Profile) -> Option<f64> {
+    match name {
+        "gate_depth" | "gate_threshold" | "nasal" => .None,
+        "denoise" => .Some(podio.autotune.CLEAR_DB - (profile.speech_db - (profile.room_db ?? profile.floor_db))),
+        "lowcut" => .Some(profile.off("boom")),
+        "presence" => .Some(-profile.off(name)),
+        "air" => .Some(profile.off(name).abs()),
+        "compression" => .Some(profile.spread_db? - podio.profile.REFERENCE_SPREAD_DB),
+        "deess" => .Some(profile.ess_db - podio.profile.REFERENCE_ESS_DB),
+        _ => .Some(profile.off(name))
+    }
+}
+
+priv fn furthest(profile: podio.profile.Profile) -> Vec<str> {
+    let names: Vec<str> = []
+    let scores: Vec<f64> = []
+    for name in NAMES {
+        let .Some(score) = off(name, profile) else { continue }
+        if score <= 0.0 { continue }
+        let rank = for position in 0..scores.len() {
+            if score > scores[position] { break position }
+        } else { scores.len() }
+        names.insert(rank, name.clone()) ?? { assert false }
+        scores.insert(rank, score) ?? { assert false }
+    }
+    if names.len() > 3 { names.truncate(3) }
+    names
+}
+
+pub fn suggest(words: Vec<str>, profile: podio.profile.Profile, chain: Vec<podio.config.Spec>) -> (Vec<str>, Vec<str>)
+    fails { podio.config.Invalid } {
+    let names: Vec<str> = []
+    let notes: Vec<str> = []
+    for word in words {
+        let complaint_info = complaint(word)?
+        if !complaint_info.instead.is_empty() { notes.push("$word: ${complaint_info.instead}") }
+        let found = if word == NOTHING { furthest(profile) } else { complaint_info.levers }
+        if word == NOTHING && found.is_empty() {
+            notes.push("$word: no measure of the take is off the reference voices in a way a lever mends")
+        }
+        for name in found {
+            if unusable(lever(name)?, chain)? is .Some(why) { notes.push("$name: $why") }
+            else if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    (names, notes)
+}

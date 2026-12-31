@@ -1,0 +1,206 @@
+namespace podio.prep
+
+pub struct Options {
+    pub rigs: podio.rigs.Rigs, pub rig: Option<str> = .None, pub bleep: bool = true,
+    pub wordlist: Option<str> = .None, pub default_wordlist: str, pub detection: podio.detect.Detection,
+    pub models: str, pub keep_temp: Option<str> = .None
+}
+
+pub struct Job {
+    pub take: podio.config.Take, pub media: str, pub output: str, pub wordlist: Option<str>,
+    pub detection: podio.detect.Detection, pub models: str, pub keep: Option<str>, pub delay: f64
+}
+
+priv fn wav(media: str) -> bool { std.text.eq_ignore_ascii_case(podio.path.suffix(media), ".wav") }
+
+pub fn output_path(media: str) -> str {
+    let suffix = if wav(media) { ".wav" } else { ".mov" }
+    podio.path.sibling(media, "${podio.path.stem(media)}_prepped$suffix")
+}
+
+priv fn delay(ffmpeg: podio.ffmpeg.Ffmpeg, media: str, take: podio.config.Take) -> f64 needs { std.sys.Process }
+    fails { podio.config.Invalid, std.sys.IoError } {
+    let frames = take.audio_delay_frames
+    if frames == 0 || wav(media) { return 0.0 }
+    let rate = try { ffmpeg.frame_rate(media)? } catch {
+        podio.ffmpeg.Failed { message } => {
+            let problem = "${podio.path.file(media)}: audio_delay_frames = $frames counts frames of a picture"
+            let correction = "set [takes.${take.name}] audio_delay_frames = 0 in audio.toml"
+            fail podio.config.Invalid { message: "$problem, and $message; for a file with no picture, $correction" }
+        },
+        _ => ?
+    }
+    frames.to_f64() / rate
+}
+
+// Validate the full batch before the first expensive render or model load.
+pub fn plan(ffmpeg: podio.ffmpeg.Ffmpeg, files: Vec<str>, opts: Options) -> Vec<Job>
+    needs { std.sys.Fs, std.sys.Process, podio.levels.Libm }
+    fails { podio.config.Invalid, podio.wordlist.Invalid, std.sys.IoError, std.Malformed } {
+    let jobs: Vec<Job> = []
+    let seen = Set.new<str>()
+    let doubled: Vec<str> = []
+    for media in files {
+        if !std.sys.Fs.exists(media)? { fail podio.config.Invalid { message: "no file at $media" } }
+        let take = podio.config.load_take(media, opts.rigs, opts.rig, .None)?
+        try { podio.stages.check_chain(take.chain, opts.models)? } catch {
+            podio.config.Invalid { message } => fail podio.config.Invalid {
+                message: "${podio.path.file(media)}: $message" },
+            _ => ?
+        }
+        let wordlist: Option<str> = .None
+        if opts.bleep {
+            let chosen = opts.wordlist ?? (take.wordlist ?? opts.default_wordlist)
+            let _ = podio.wordlist.from_file(chosen)?
+            wordlist = .Some(chosen.clone())
+        }
+        let keep: Option<str> = .None
+        if opts.keep_temp is .Some(root) {
+            keep = .Some(podio.path.join(root, take.name))
+            if seen.contains(take.name) && !doubled.contains(take.name) { doubled.push(take.name.clone()) }
+            let _ = seen.insert(take.name.clone())
+        }
+        let seconds = delay(ffmpeg, media, take)?
+        jobs.push(Job { take, media: media.clone(), output: output_path(media), wordlist,
+            detection: opts.detection.clone(), models: opts.models.clone(), keep, delay: seconds })
+    }
+    if !doubled.is_empty() {
+        doubled.sort()
+        let names = std.text.join(doubled, ", ")
+        fail podio.config.Invalid {
+            message: "--keep-temp keeps each file under its name, and $names is given more than once"
+        }
+    }
+    jobs
+}
+
+priv fn publish(ffmpeg: podio.ffmpeg.Ffmpeg, job: Job, audio: str, comment: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, podio.ffmpeg.Failed } {
+    let name = podio.clean.label(job.take.name)
+    let frames = job.take.audio_delay_frames
+    let partial = podio.ffmpeg.partial(job.output)
+    try {
+        if wav(job.media) {
+            if frames != 0 {
+                let file = podio.path.file(job.media)
+                std.sys.Stdio.eprintln(
+                    "$name audio_delay_frames = $frames not applied: $file has no picture to sync to")
+            }
+            let _ = podio.ffmpeg.run(ffmpeg.tag(audio, partial, comment))?
+        } else {
+            if frames != 0 {
+                let milliseconds = podio.clean.signed(job.delay * 1000.0)
+                std.sys.Stdio.eprintln("$name audio delayed $frames frame(s), $milliseconds ms")
+            }
+            ffmpeg.encode_video(job.media, audio, partial, job.delay, comment)?
+        }
+        podio.ffmpeg.publish(job.output)?
+    } catch {
+        error => {
+            podio.ffmpeg.discard(partial)?;
+            fail error
+        }
+    }
+}
+
+priv fn render(ffmpeg: podio.ffmpeg.Ffmpeg, adapter: podio.transcribe.Adapter, job: Job, work: str, threads: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, podio.levels.Libm }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed, podio.config.Invalid,
+    podio.wordlist.Invalid, podio.bleep.Invalid, podio.transcribe.Failed } {
+    let name = job.take.name
+    let cleaned = podio.path.join(work, "${name}_cleaned.wav")
+    let result = podio.clean.process(ffmpeg, job.take, job.models, work, cleaned)?
+    let audio = cleaned.clone()
+    let message = "not bleeped"
+    if job.wordlist is .Some(file) {
+        let list = podio.wordlist.from_file(file)?
+        let detected = podio.censor.detect_into(ffmpeg, adapter, cleaned, work, name, list, job.detection, threads)?
+        let count = detected.spans.len()
+        std.sys.Stdio.eprintln("${podio.clean.label(name)} detected $count span(s)")
+        audio = podio.censor.splice(ffmpeg, cleaned, detected, work, name)?
+        message = "$count span(s) bleeped"
+    }
+    podio.clean.write_sidecar(podio.path.join(work, "audio_analysis.toml"), [result])?
+    publish(ffmpeg, job, audio, "podio ${podio.VERSION}: $message")?
+    message
+}
+
+pub fn outside(label: str, output: str, delivered: podio.ffmpeg.Loudness) needs { std.sys.Stdio } {
+    if !podio.levels.meets_delivery(delivered.integrated, delivered.peak) {
+        let level = podio.clean.fixed(delivered.integrated, 0)
+        let peak = podio.clean.fixed(delivered.peak, 0)
+        let target = podio.text.general(podio.levels.TARGET_LUFS)
+        let limit = podio.text.general(podio.levels.TRUE_PEAK_LIMIT_DB)
+        let file = podio.path.file(output)
+        std.sys.Stdio.eprintln("$label WARN  $file is I $level LUFS  TP $peak dB, outside $target LUFS / $limit dBTP")
+    }
+}
+
+priv fn one(ffmpeg: podio.ffmpeg.Ffmpeg, adapter: podio.transcribe.Adapter, job: Job, threads: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, podio.levels.Libm }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed, podio.config.Invalid,
+    podio.wordlist.Invalid, podio.bleep.Invalid, podio.transcribe.Failed } {
+    let message = if job.keep is .Some(work) {
+        std.sys.Fs.make_dir_all(work)?
+        render(ffmpeg, adapter, job, work, threads)?
+    } else {
+        let tmp = podio.path.temporary_in(adapter.tmp)?
+        let result = try { render(ffmpeg, adapter, job, tmp, threads)? } catch {
+            error => {
+                std.sys.Fs.remove_tree(tmp)?;
+                fail error
+            }
+        }
+        std.sys.Fs.remove_tree(tmp)?
+        result
+    }
+    let name = podio.clean.label(job.take.name)
+    outside(name, job.output, podio.deliver.measure(ffmpeg, job.output)?)
+    std.sys.Stdio.eprintln("$name wrote ${job.output} ($message)")
+}
+
+// A failure is an outcome of just this file; never cancel the other takes.
+priv fn attempt(ffmpeg: podio.ffmpeg.Ffmpeg, adapter: podio.transcribe.Adapter, job: Job, threads: u64) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, podio.levels.Libm } {
+    let why = try {
+        one(ffmpeg, adapter, job, threads)?;
+        return 0
+    } catch {
+        std.sys.IoError { path, kind } => podio.path.io_message(path, kind),
+        std.Malformed { at: offset } => "invalid UTF-8 at byte $offset",
+        std.json.Bad { at: offset, expected, .. } => "expected $expected at byte $offset",
+        podio.ffmpeg.Failed { message } => message,
+        podio.config.Invalid { message } => message,
+        podio.wordlist.Invalid { message } => message,
+        podio.bleep.Invalid { message } => message,
+        podio.transcribe.Failed { message } => message
+    }
+    let name = podio.clean.label(job.take.name)
+    std.sys.Stdio.eprintln("$name FAILED ${job.media}: $why")
+    try {
+        if std.sys.Fs.exists(job.output)? {
+            std.sys.Stdio.eprintln("$name NOTE   ${podio.path.file(job.output)} is left from an earlier run")
+        }
+    } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$name ${podio.path.io_message(path, kind)}")
+    }
+    1
+}
+
+priv fn threads_each(total: u64, workers: u64) -> u64 { std.num.max(1u64, total / workers) }
+
+pub fn run(ffmpeg: podio.ffmpeg.Ffmpeg, jobs: Vec<Job>, parallel: u64) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock, podio.levels.Libm,
+    std.tasks.Tasks, std.os.Libc } {
+    let workers = std.num.max(1u64, std.num.min(parallel, jobs.len()))
+    let threads = threads_each(podio.censor.threads(), workers)
+    let adapter = podio.transcribe.Adapter.new()
+    let failed = 0u64
+    if workers == 1 {
+        for job in jobs { failed += attempt(ffmpeg, adapter, job, threads) }
+    } else {
+        let results = std.tasks.for_n_bounded(jobs.len(), workers) { i => attempt(ffmpeg, adapter, jobs[i], threads) }
+        for failures in results { failed += failures }
+    }
+    failed
+}

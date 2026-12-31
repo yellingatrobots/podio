@@ -1,0 +1,45 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Position {
+    text: str, state: str, @std.Json(raw) details: str, @std.Json(raw) chain: str, @std.Json(raw) pair: str,
+    answers: u64, left: Vec<str>, notes: Vec<str>, told: Option<podio.session.Told>
+}
+@derive(std.Json)
+priv struct Comparing {
+    lever: str
+    @std.Json(rename: "lo") lower: f64
+    @std.Json(rename: "hi") upper: f64
+    gentler: f64
+    stronger: f64
+}
+@derive(std.Json)
+priv struct Confirming { lever: str, before: f64, after: f64 }
+
+@derive(std.Json)
+priv struct SessionCase { source: str, undo: bool }
+
+priv fn sessions(line: str) -> str fails { std.json.Bad } {
+    try {
+        let input = std.json.decode<SessionCase>(line)?
+        let (session, about) = podio.session.from_json(input.source)?
+        if input.undo { session.undo()? }
+        let pos = podio.session.replay(session)?
+        let details = match pos.state {
+            .Choosing => "{\"suggested\":${std.json.encode(pos.left)}}",
+            .Finished => "{}",
+            .Comparing { lever, lower, upper, gentler, stronger } => std.json.encode(Comparing {
+                lever: lever.clone(), lower, upper, gentler, stronger
+            }),
+            .Confirming { lever, before, after } => std.json.encode(Confirming { lever: lever.clone(), before, after })
+        }
+        let pair = if pos.pair is .Some(both) {
+            "[${podio.session.chain_json(both.first)},${podio.session.chain_json(both.second)}]" } else { "null" }
+        std.json.encode(Position { text: podio.session.to_json(session, about)?, state: pos.state.name(), details,
+            chain: podio.session.chain_json(pos.chain), pair, answers: pos.answers, left: pos.left, notes: pos.notes,
+            told: pos.told })
+    } catch {
+        podio.config.Invalid { message } => std.json.encode(message),
+        _ => ?
+    }
+}

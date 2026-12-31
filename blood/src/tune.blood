@@ -1,0 +1,203 @@
+namespace podio.tune
+
+pub const DEFAULT_RIG: str = "default"
+pub const SESSION: str = "session.json"
+pub const CANDIDATE: str = "candidate.toml"
+pub const STEPS: [str; 8] = ["start", "status", "lever", "play", "answer", "undo", "accept", "discard"]
+
+pub struct Options {
+    pub rigs: podio.rigs.Rigs, pub rig: Option<str> = .None, pub models: str, pub data: str,
+    pub play: bool = true, pub save_rig: Option<str> = .None, pub rigs_directory: Option<str> = .None,
+    pub force: bool = false
+}
+pub struct Begun { pub media: str, pub take: podio.config.Take, pub of_rig: Vec<podio.config.Spec>,
+    pub profile: podio.profile.Profile }
+
+pub fn workspace(media: str) -> str { podio.path.sibling(media, ".podio/tune/${podio.path.stem(media)}") }
+pub fn file(media: str, name: str) -> str { podio.path.join(workspace(media), name) }
+priv fn config(media: str) -> str { podio.path.sibling(media, podio.config.EPISODE_CONFIG) }
+
+pub fn validate_step(name: str, value: Option<str>) fails { podio.config.Invalid } {
+    let what = match name {
+        "lever" => "the name of a lever",
+        "answer" => "one of first, second, same",
+        "start" => return,
+        "status" | "play" | "undo" | "accept" | "discard" => "",
+        _ => fail podio.config.Invalid { message: "unknown step '$name'" }
+    }
+    if value.is_none() && !what.is_empty() { fail podio.config.Invalid { message: "'$name' needs a value: $what" } }
+    if value is .Some(argument) && what.is_empty() {
+        fail podio.config.Invalid { message: "'$name' takes no value, and got ${podio.text.repr(argument)}" }
+    }
+}
+
+pub fn Begun.proposal(begun: Begun, data: str, keep_set: bool) -> podio.autotune.Proposal needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed } {
+    let untouched = podio.config.rig_chain(podio.rigs.Rigs { directories: [podio.path.join(data, "rigs")] },
+        DEFAULT_RIG)?
+    let keep = if keep_set { podio.autotune.set_stages(begun.of_rig, untouched)? } else { [] }
+    podio.autotune.propose(begun.profile, begun.take.chain, keep)?
+}
+
+priv fn own_settings(take: podio.config.Take, original: Vec<podio.config.Spec>) -> bool fails { podio.config.Invalid } {
+    if original.len() != take.chain.len() { return true }
+    for index in 0..original.len() {
+        let before = podio.stages.build_stage(original[index])?.settings
+        let after = podio.stages.build_stage(take.chain[index])?.settings
+        if !podio.episode.same(before.value(), after.value()) { return true }
+    }
+    false
+}
+
+pub fn begin(ffmpeg: podio.ffmpeg.Ffmpeg, media: str, opts: Options, automatic: bool) -> Begun
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, podio.levels.Libm }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, podio.ffmpeg.Failed } {
+    if !podio.path.is_kind(media, .File)? { fail podio.config.Invalid { message: "no file at $media" } }
+    let (take, of_rig) = podio.config.load_take_and_rig(media, opts.rigs, opts.rig, .Some(DEFAULT_RIG))?
+    podio.stages.check_chain(take.chain, opts.models)?
+    if automatic && own_settings(take, of_rig)? && !opts.force {
+        let message = "${podio.path.file(media)} has settings of its own in ${config(media)}: "
+        message.push("go on from them with 'podio tune $media', or measure it again and replace them with --force")
+        fail podio.config.Invalid { message }
+    }
+    let profile = podio.profile.measure(ffmpeg, take.source)?
+    Begun { media: media.clone(), take, of_rig, profile }
+}
+
+@derive(std.Json, Eq)
+pub struct Mark { pub name: str, pub size: u64, pub mtime_ns: i64 }
+@derive(std.Json)
+pub struct About {
+    pub take: str, pub source: Mark, pub config: Option<str>, pub rig: str, @std.Json(raw) pub rig_chain: str,
+    pub audio_delay_frames: i64, @std.Json(raw) pub base: str, pub proposed: Vec<str>, pub warnings: Vec<str>
+}
+
+// Keep About's raw JSON for saving. Preview and accept use the very chain
+// that passed the stale-session check, not another decode of its text.
+pub struct Open { pub session: podio.session.Session, pub about: About, pub of_rig: Vec<podio.config.Spec> }
+
+priv fn mark(path: str) -> Mark needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = podio.path.stat(path)?
+    Mark { name: podio.path.file(path), size: stat.len, mtime_ns: stat.modified.ns }
+}
+priv fn digest(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let hash = std.crypto.sha256(std.sys.Fs.read(path)?)
+    .Some(std.text.to_hex([byte for byte in hash]))
+}
+
+pub fn none_open(media: str) needs { std.sys.Fs } fails { podio.config.Invalid, std.sys.IoError } {
+    if std.sys.Fs.exists(file(media, SESSION))? {
+        let resume = "go on with 'podio tune $media status', or end it with 'accept' or 'discard'"
+        fail podio.config.Invalid { message: "a session of ${podio.path.file(media)} is open: $resume" }
+    }
+}
+
+pub fn seed() -> u64 needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = try { std.sys.Random.bytes(4)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "random seed")
+    }
+    std.bytes.load_u32_le(bytes, 0).to_u64()
+}
+
+pub fn started(begun: Begun, words: str, opts: Options, seed: u64) -> Open needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed } {
+    none_open(begun.media)?
+    let heard = [word.trim().clone() for word in words.split(",") if !word.trim().is_empty()]
+    if heard.is_empty() { heard.push(podio.levers.NOTHING.clone()) }
+    let offer = begun.proposal(opts.data, true)?
+    let own = own_settings(begun.take, begun.of_rig)?
+    let about = About { take: begun.take.name.clone(), source: mark(begun.take.source)?,
+        config: digest(config(begun.media))?,
+        rig: begun.take.rig.clone(), rig_chain: podio.session.chain_json(begun.of_rig),
+        audio_delay_frames: begun.take.audio_delay_frames,
+        base: podio.session.chain_json(begun.take.chain), proposed: if own { [] } else { offer.reasons },
+        warnings: offer.warnings }
+    let chain = if own { begun.take.chain.clone() } else { offer.chain }
+    let session = podio.session.Session { profile: begun.profile.clone(), chain, seed, events: [.Heard(heard)] }
+    Open { session, about, of_rig: begun.of_rig.clone() }
+}
+
+priv fn stale(media: str, changed: Vec<str>) -> podio.config.Invalid {
+    let reason = std.text.join(changed, " and ")
+    let name = podio.path.file(media)
+    let restart = "end it with 'podio tune $media discard', then start again"
+    podio.config.Invalid { message: "$reason changed since the session of $name started: $restart" }
+}
+
+// Reject stale work before applying any step, even status. A recording is
+// marked by size and mtime; the small config is checked byte for byte.
+pub fn opened(media: str, opts: Options) -> Open needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = file(media, SESSION)
+    let name = podio.path.file(media)
+    if !std.sys.Fs.exists(path)? {
+        fail podio.config.Invalid {
+            message: "no session of $name is open: start one with 'podio tune $media start WORDS'" }
+    }
+    let (session, raw) = try { podio.session.from_json(std.sys.Fs.read_text(path)?)? } catch {
+        podio.config.Invalid { message } => fail podio.config.Invalid {
+            message: "$path: $message; remove it to start again" },
+        _ => ?
+    }
+    let about = std.json.decode<About>(raw)?
+    if podio.path.file(about.source.name) != about.source.name {
+        fail podio.config.Invalid { message: "$path: invalid source name" }
+    }
+    let source = podio.path.sibling(media, about.source.name)
+    let changed: Vec<str> = []
+    if !podio.path.is_kind(source, .File)? || mark(source)? != about.source { changed.push(source) }
+    if digest(config(media))? != about.config { changed.push(config(media)) }
+    if opts.rig is .Some(rig) && rig != about.rig {
+        changed.push("the rig given (--rig $rig, and it was ${about.rig})")
+        fail stale(media, changed)
+    }
+    let of_rig = podio.session.read_chain(about.rig_chain)?
+    let now = podio.config.rig_chain(opts.rigs, about.rig)?
+    if !podio.episode.same(podio.config.as_array(of_rig), podio.config.as_array(now)) {
+        changed.push("the rig ${about.rig}")
+    }
+    if !changed.is_empty() { fail stale(media, changed) }
+    Open { session, about, of_rig }
+}
+
+pub fn Open.apply(mut open: Open, name: str, value: Option<str>) fails { podio.config.Invalid } {
+    validate_step(name, value)?
+    match name {
+        "lever" => open.session.events.push(.Picked((value ?? "").clone())),
+        "answer" => open.session.events.push(podio.session.answer(value ?? "")?),
+        "undo" => open.session.undo()?,
+        _ => ()
+    }
+}
+
+pub fn Open.keep(open: Open, media: str) -> podio.session.Position needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.json.Bad } {
+    let position = podio.session.replay(open.session)?
+    let text = podio.session.to_json(open.session, std.json.encode(open.about))?
+    std.sys.Fs.make_dir_all(workspace(media))?
+    std.sys.Fs.write_atomic(file(media, SESSION), text)?
+    position
+}
+
+pub fn guide(data: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, podio.config.Invalid } {
+    let levers: Vec<str> = []
+    for name in podio.levers.NAMES {
+        let lever = podio.levers.lever(name)?
+        let rest = if lever.rest == lever.gentle { "" } else { ", at rest at ${lever.shown(lever.rest)}" }
+        let range = "From ${lever.shown(lever.gentle)} to ${lever.shown(lever.strong)}$rest."
+        let excerpt = "Judged on the excerpt `${lever.excerpt}`."
+        levers.push("- `$name`: ${lever.purpose}. $range Too strong: ${lever.harm}. $excerpt")
+    }
+    let words: Vec<str> = []
+    for word in podio.levers.WORDS {
+        let complaint = podio.levers.complaint(word)?
+        let names = ["`$name`" for name in complaint.levers]
+        let how = if !names.is_empty() { "Levers: ${std.text.join(names, ", ")}." }
+        else if !complaint.instead.is_empty() { "No lever: ${complaint.instead}." }
+        else { "Levers: those whose measure is furthest off the reference voices." }
+        words.push("- `$word`: ${complaint.heard}. $how")
+    }
+    let text = std.sys.Fs.read_text(podio.path.join(data, "tune_guide.md"))?
+    text.replace("{{levers}}", std.text.join(levers, "\n")).replace("{{words}}", std.text.join(words, "\n"))
+}

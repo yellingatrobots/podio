@@ -1,0 +1,496 @@
+namespace podio.cli
+
+// Reference help at 80 columns, captured by judge/help_pages.py.
+pub fn help(command: str) -> str {
+    match command {
+        "podio" => HELP_PODIO,
+        "prep" => HELP_PREP,
+        "master" => HELP_MASTER,
+        "censor" => HELP_CENSOR,
+        "init" => HELP_INIT,
+        "tune" => HELP_TUNE,
+        "devices" => HELP_DEVICES,
+        "bumper" => HELP_BUMPER,
+        "speech" => HELP_SPEECH,
+        "debug" => HELP_DEBUG,
+        "clean" => HELP_CLEAN,
+        "detect" => HELP_DETECT,
+        "bleep" => HELP_BLEEP,
+        "mux" => HELP_MUX,
+        "normalize" => HELP_NORMALIZE,
+        _ => {
+            assert false;
+            return ""
+        }
+    }
+}
+
+priv const HELP_PODIO: str = r#"usage: podio [-h] [--version] COMMAND ...
+
+Make podcast recordings ready for production, and master the edit.
+
+  podio prep FILE...   NAME.mp4 or NAME.wav ──▶ clean ──▶ -16 LUFS ──▶ bleep
+                       ──▶ NAME_prepped.mov or NAME_prepped.wav
+  podio master FILE    the NLE's export ──▶ compress ──▶ -16 LUFS
+                       ──▶ FILE_mastered.mp4
+  podio censor FILE    bleep one file as it is: no clean, no leveling
+                       ──▶ FILE_censored.wav, or FILE_censored.mov for a video
+  podio init [FILE...] write audio.toml: every setting, at its default
+  podio tune FILE      set the chain of one take: by its measures, by ear
+                       with pairs to compare, or through an agent
+                       ──▶ [takes.NAME] in the audio.toml beside FILE
+  podio devices        list the microphones a bumper can be recorded from
+  podio bumper [OUT]   record an intro or outro straight to a 48 kHz wav
+  podio speech FILE    print where the speech of FILE starts and ends
+
+  podio debug STEP     run one step of prep on its own:
+    podio debug clean      the chain and -16 LUFS, no bleep
+    podio debug detect     transcribe and match ──▶ a manifest to edit
+    podio debug bleep      the tone over each span of a manifest
+    podio debug mux        audio over a video's picture
+    podio debug normalize  16 kHz mono, as WhisperX hears it
+
+'podio COMMAND --help' shows a command's steps and options.
+
+options:
+  -h, --help  show this help message and exit
+  --version   show program's version number and exit
+"#
+priv const HELP_PREP: str = r#"usage: podio prep [-h] [--no-bleep] [-j N] [--keep-temp DIR] [--rigs DIR]
+                  [--rig NAME] [--rnnoise-models MODELS] [--wordlist WORDLIST]
+                  [--model MODEL] [--asr-device ASR_DEVICE]
+                  [--language LANGUAGE] [--min-confidence MIN_CONFIDENCE]
+                  [--inset INSET]
+                  FILE [FILE ...]
+
+make each FILE ready for the NLE.
+
+  NAME.mp4 or NAME.wav
+    1  clean   the rig's chain, at 48 kHz
+    2  level   -16 LUFS integrated, under -1 dBTP
+    3  detect  transcribe (WhisperX), match the wordlist
+    4  bleep   a tone over each word found, or over the stem in it
+  ──▶ NAME_prepped.mov (picture copied, 24-bit PCM)
+      or NAME_prepped.wav (24-bit, 48 kHz)
+
+A NAME.wav beside NAME.mp4 is the audio; the mp4 then only gives the
+picture. The rig is --rig if given, else the one an audio.toml beside
+the file names in [takes.NAME] rig = "...", else the one named NAME.
+A rig is looked for in the directory that rigs = "DIR" names in
+config.toml in $XDG_CONFIG_HOME/podio (~/.config/podio), or in
+rigs/ there when it names none, then among the rigs podio ships.
+--rigs DIR is read alone.
+Every file is checked before any work starts; then they run in
+parallel, and one failing does not stop the others. Intermediates go
+to a temporary directory.
+
+positional arguments:
+  FILE                  an .mp4 (or other video) or a .wav
+
+options:
+  -h, --help            show this help message and exit
+  --no-bleep            skip steps 3 and 4: nothing is transcribed or bleeped
+  -j N, --jobs N        files to prep at once (default: all of them)
+  --keep-temp DIR       keep the intermediates of each file in DIR/NAME
+  --rigs DIR            the one directory to read rig files from (default: the
+                        directory config.toml names, then the rigs podio
+                        ships)
+  --rig NAME            the rig for every FILE, over audio.toml's and the one
+                        named after the file
+  --rnnoise-models MODELS
+                        directory of .rnnn files for rnnoise (default:
+                        $RNNOISE_MODELS)
+
+detection (not with --no-bleep):
+  --wordlist WORDLIST   wordlist to bleep (default: audio.toml's [censor]
+                        wordlist, else the one podio ships)
+  --model MODEL         WhisperX model (default base.en; large-v3 for higher
+                        accuracy)
+  --asr-device ASR_DEVICE
+                        where WhisperX runs: cpu or cuda (default cpu)
+  --language LANGUAGE   the language spoken (default en)
+  --min-confidence MIN_CONFIDENCE
+                        drop words heard below this ASR confidence (default 0:
+                        keep all)
+  --inset INSET         seconds to shrink each span edge inward (default 0.03)
+"#
+priv const HELP_MASTER: str = r#"usage: podio master [-h] [--out OUT] [--no-compress] FILE
+
+master the NLE's export for publishing.
+
+  FILE, e.g. EPISODE.mov exported with PCM audio
+    1  compress  gain to -16 LUFS, then one gentle bus compressor
+                 over the mix (2:1 above -18 dB)
+    2  level     gain and a true-peak limiter to -16 LUFS integrated,
+                 under -1 dBTP
+    3  encode    picture copied, audio to 192 kbps AAC
+  ──▶ FILE_mastered.mp4
+
+The picture is copied, so export a codec an mp4 carries (H.264).
+Export the audio as PCM: this then writes its only lossy encode.
+The encoded file is metered, and a miss of the target is reported.
+
+positional arguments:
+  FILE           the NLE's export: a .mov (or other video)
+
+options:
+  -h, --help     show this help message and exit
+  --out OUT      output file (default: FILE_mastered.mp4)
+  --no-compress  no bus compressor: level and limit only
+"#
+priv const HELP_CENSOR: str = r#"usage: podio censor [-h] [--out OUT] [--freq FREQ] [--wordlist WORDLIST]
+                    [--model MODEL] [--asr-device ASR_DEVICE]
+                    [--language LANGUAGE] [--min-confidence MIN_CONFIDENCE]
+                    [--inset INSET]
+                    FILE
+
+bleep one file as it is.
+
+  FILE, e.g. a clip, a bumper, a take already mixed elsewhere
+    1  detect  transcribe (WhisperX), match the wordlist
+    2  bleep   a tone over each word found, or over the stem in
+               it; every other sample is untouched
+  ──▶ FILE_censored.mov (picture copied, 24-bit PCM)
+      or FILE_censored.wav (24-bit, FILE's rate and channels)
+
+No chain, no leveling and no audio delay: for those, 'podio prep'.
+No rig or audio.toml is read; --wordlist is the only wordlist. Each
+span bleeped is listed with its time. To review the spans before
+any tone goes on, 'podio debug detect' and then 'podio debug bleep'.
+
+positional arguments:
+  FILE                  any file ffmpeg can decode, with or without a picture
+
+options:
+  -h, --help            show this help message and exit
+  --out OUT             output file (default: FILE_censored.mov for a video,
+                        else FILE_censored.wav)
+  --freq FREQ           the tone's frequency in Hz (default 1000)
+
+detection:
+  --wordlist WORDLIST   wordlist to censor against (default: the one podio
+                        ships)
+  --model MODEL         WhisperX model (default base.en; large-v3 for higher
+                        accuracy)
+  --asr-device ASR_DEVICE
+                        where WhisperX runs: cpu or cuda (default cpu)
+  --language LANGUAGE   the language spoken (default en)
+  --min-confidence MIN_CONFIDENCE
+                        drop words heard below this ASR confidence (default 0:
+                        keep all)
+  --inset INSET         seconds to shrink each span edge inward (default 0.03)
+"#
+priv const HELP_INIT: str = r#"usage: podio init [-h] [--rigs DIR] [--force] [FILE ...]
+
+write an audio.toml with every setting at its default.
+
+  FILE... (default: the takes here) ──▶ audio.toml beside them
+
+Each take gets its rig, its audio delay and every stage of the rig,
+all commented out at the value the take gets without the file. A
+take with no rig of its name gets the rigs to choose from. The rigs
+are found as 'podio prep' finds them. Files podio wrote (NAME_prepped
+and the like) are not takes. An existing audio.toml is kept
+unless --force.
+
+positional arguments:
+  FILE        the takes to configure (default: every take in this directory)
+
+options:
+  -h, --help  show this help message and exit
+  --rigs DIR  the one directory to read rig files from (default: the directory
+              config.toml names, then the rigs podio ships)
+  --force     write over an existing audio.toml
+"#
+priv const HELP_TUNE: str = r#"usage: podio tune [-h] [--auto] [--guide] [--no-play] [--save-rig NAME]
+                  [--force] [--rigs DIR] [--rig NAME]
+                  [--rnnoise-models MODELS]
+                  [FILE] [STEP] [VALUE]
+
+set the chain of the take FILE, and write it to audio.toml.
+
+  FILE, e.g. NAME.wav or NAME.mp4
+    1  measure  the noise floor and the room, the level of the
+                speech and of the softest of it, the tone of the
+                voice, its "s", how even it is
+    2  propose  a chain from those measures, for a take that has
+                no settings of its own yet
+    3  compare  what do you hear? Then pairs of one excerpt, the
+                same but for one lever: which is better? Three
+                pairs set a lever, a fourth sets it against the
+                value it had. 12 answers at most
+    4  accept   only then is anything written
+  ──▶ [takes.NAME] in the audio.toml beside FILE: the
+      settings that differ from the rig. Every other line of the
+      file stays as it is, and the old file is audio.toml.bak
+
+podio tune FILE            at the keys: 1, 2, s (cannot tell),
+                           r (hear again), u (undo), l (another
+                           lever), f (finish), q (stop, go on later)
+podio tune FILE --auto     steps 1 and 2 only, then write: asks
+                           nothing and plays nothing
+podio tune FILE STEP [VALUE]
+                           one step, and one JSON object on stdout,
+                           for an agent: start [WORDS] | status |
+                           lever NAME | play | answer first|second|
+                           same | undo | accept | discard
+podio tune --guide         how an agent uses the steps
+
+The words for what is heard: muddy, boxy, nasal, dull, hissy,
+harsh_s, boomy, uneven, choppy, noisy_pauses, echoey, nothing.
+The levers: gate_depth, gate_threshold, denoise, lowcut, boom, mud,
+box, nasal, presence, air, compression, deess.
+
+The measures leave a stage alone that the rig has set, and --auto
+refuses a take that has settings of its own: --force overrides both.
+A take with no rig of its name starts from the rig 'default'. The
+session is kept in .podio/tune/NAME beside FILE until it is
+accepted or discarded. A pair is played with ffplay.
+
+positional arguments:
+  FILE                  the take: an .mp4 (or other video) or a .wav
+  STEP                  one step of a session, for an agent
+  VALUE                 what the step takes: words, a lever, an answer
+
+options:
+  -h, --help            show this help message and exit
+  --auto                set the chain from the measures and write it; ask
+                        nothing
+  --guide               print the instructions for an agent
+  --no-play             render each pair and give its paths; play nothing
+  --save-rig NAME       with accept or --auto: also write the chain as the rig
+                        NAME, in --rigs DIR or else in the user's rigs
+                        directory (config.toml)
+  --force               with --auto: replace the settings the take has, and
+                        measure also what its rig has set; with --save-rig:
+                        write over a rig that is there
+  --rigs DIR            the one directory to read rig files from (default: the
+                        directory config.toml names, then the rigs podio
+                        ships)
+  --rig NAME            the rig for every FILE, over audio.toml's and the one
+                        named after the file
+  --rnnoise-models MODELS
+                        directory of .rnnn files for rnnoise (default:
+                        $RNNOISE_MODELS)
+"#
+priv const HELP_DEVICES: str = r#"usage: podio devices [-h]
+
+list the microphones a bumper can be recorded from.
+
+Records nothing. Numbers this machine's capture devices so that
+'podio bumper --device N' can name one. The numbers shift when a
+device connects; the name printed beside each one does not.
+
+options:
+  -h, --help  show this help message and exit
+"#
+priv const HELP_BUMPER: str = r#"usage: podio bumper [-h] [--device DEVICE] [--force] [out]
+
+record an intro, outro or transition.
+
+  microphone ──▶ ffmpeg capture ──▶ OUT, mono 48 kHz 24-bit
+
+Captured through OpenAL; on Linux, pulse or alsa if OpenAL finds
+nothing.
+
+Recorded raw, at the rate prep writes. To bring it to the takes'
+loudness: 'podio prep OUT --no-bleep'. Press q to stop. An existing
+OUT is kept unless --force.
+
+positional arguments:
+  out              the file to record to (default: bumper.wav)
+
+options:
+  -h, --help       show this help message and exit
+  --device DEVICE  a number from 'podio devices', or a device name to pass
+                   straight to ffmpeg (default: the system's own choice)
+  --force          record over an existing file
+"#
+priv const HELP_SPEECH: str = r#"usage: podio speech [-h] FILE
+
+print where the speech of FILE starts and ends.
+
+  FILE, e.g. a bumper as it was recorded, or prepped
+    1  measure  the level of every 10 ms, over the whole band and
+                between 100 Hz and 1000 Hz
+    2  voice    the first and the last voiced sound: loud between
+                those two frequencies, where a breath and a click
+                are not
+    3  edges    a consonant next to the voice, and the fall of the
+                last sound, are inside; a breath is outside
+    4  handle   100 ms more on each side
+  ──▶ JSON on stdout: {"version": 1, "file": FILE,
+      "speech": {"start": S, "end": S}}, in seconds from the
+      start of FILE; "speech": null when there is none
+
+Writes no file and changes none. No model: the same file gives the
+same answer. Made for one line by one speaker. A file with no
+speech but a steady noise is taken for speech from end to end.
+A file with no speech but a breath has the breath taken for speech.
+
+positional arguments:
+  FILE        any file ffmpeg can decode
+
+options:
+  -h, --help  show this help message and exit
+"#
+priv const HELP_DEBUG: str = r#"usage: podio debug [-h] STEP ...
+
+debug: run one step of prep on its own, to find what went wrong.
+
+  podio debug clean FILE...       the chain and -16 LUFS ──▶ NAME_cleaned.wav
+                                  (--dry-run: print the noise floor and the
+                                  resolved chain, write nothing)
+  podio debug detect AUDIO        transcribe, match the wordlist
+                                  ──▶ manifest.json + NAME_transcript.json
+  podio debug bleep AUDIO MANIFEST  tone over each span ──▶ censored.wav
+  podio debug mux VIDEO AUDIO     audio over the picture ──▶ VIDEO_muxed.mov
+  podio debug normalize AUDIO     16 kHz mono, as WhisperX hears it
+
+options:
+  -h, --help  show this help message and exit
+"#
+priv const HELP_CLEAN: str = r#"usage: podio debug clean [-h] [--dry-run] [--rigs DIR] [--rig NAME]
+                         [--rnnoise-models MODELS]
+                         FILE [FILE ...]
+
+debug: clean and level each FILE, with no detection or bleep.
+
+  1  measure  the noise floor: the 5th percentile of 100 ms
+              windows, so "floor+N" values in the chain can resolve
+  2  chain    the rig's enabled stages, with audio.toml's overrides,
+              at 48 kHz
+  3  level    gain and a true-peak limiter to -16 LUFS under -1 dBTP
+  ──▶ NAME_cleaned.wav beside FILE, 24-bit, 48 kHz
+
+The rig and audio.toml are found as 'podio prep' finds them.
+
+positional arguments:
+  FILE
+
+options:
+  -h, --help            show this help message and exit
+  --dry-run             print the noise floor and resolved chain; write
+                        nothing
+  --rigs DIR            the one directory to read rig files from (default: the
+                        directory config.toml names, then the rigs podio
+                        ships)
+  --rig NAME            the rig for every FILE, over audio.toml's and the one
+                        named after the file
+  --rnnoise-models MODELS
+                        directory of .rnnn files for rnnoise (default:
+                        $RNNOISE_MODELS)
+"#
+priv const HELP_DETECT: str = r#"usage: podio debug detect [-h] [--out OUT] [--wordlist WORDLIST]
+                          [--model MODEL] [--asr-device ASR_DEVICE]
+                          [--language LANGUAGE]
+                          [--min-confidence MIN_CONFIDENCE] [--inset INSET]
+                          audio
+
+debug: find the words to bleep in one file.
+
+  1  transcribe  WhisperX: every word, with its timing (the first run
+                 downloads the model)
+  2  match       the wordlist's terms and phrases as whole words,
+                 never substrings; its stems inside a word, on
+                 their own letters; the allowlist is never matched
+  3  adjust      drop spans under --min-confidence, shrink each edge
+                 by --inset (not an edge inside a word), merge what
+                 still overlaps
+  ──▶ OUT (default manifest.json): the spans to bleep
+  ──▶ NAME_transcript.json beside it, where NAME is OUT's name
+      without _manifest: every word heard
+
+Renders no audio. next: read or edit the manifest, then
+'podio debug bleep'.
+
+positional arguments:
+  audio                 the audio to transcribe, e.g. a cleaned take
+
+options:
+  -h, --help            show this help message and exit
+  --out OUT             the manifest to write (default: manifest.json)
+
+detection:
+  --wordlist WORDLIST   wordlist to censor against (default: the one podio
+                        ships)
+  --model MODEL         WhisperX model (default base.en; large-v3 for higher
+                        accuracy)
+  --asr-device ASR_DEVICE
+                        where WhisperX runs: cpu or cuda (default cpu)
+  --language LANGUAGE   the language spoken (default en)
+  --min-confidence MIN_CONFIDENCE
+                        drop words heard below this ASR confidence (default 0:
+                        keep all)
+  --inset INSET         seconds to shrink each span edge inward (default 0.03)
+"#
+priv const HELP_BLEEP: str = r#"usage: podio debug bleep [-h] [--out OUT] [--freq FREQ] audio manifest
+
+debug: put the tone over every span of one file.
+
+  1  decode   AUDIO at its own rate and channel count
+  2  splice   a sine tone (1 kHz, --freq) at -19 dBFS RMS over each
+              span MANIFEST lists, crossed over with the take for
+              5 ms at each edge; every other sample is untouched
+  ──▶ OUT (default censored.wav)
+
+OUT's extension picks the output: .wav is 24-bit audio; .mov or .mkv
+put the 24-bit audio back over AUDIO's video; anything else does the
+same but has to encode the audio to AAC.
+
+Nothing is transcribed: what the manifest lists is what gets bleeped,
+which is how a manifest edited by hand is rendered.
+
+positional arguments:
+  audio        the audio to censor, e.g. a cleaned take
+  manifest     the spans to bleep, from 'podio debug detect'
+
+options:
+  -h, --help   show this help message and exit
+  --out OUT    output file (default: censored.wav). .wav and .mkv/.mov keep
+               24-bit PCM; anything else has to encode the audio to AAC
+  --freq FREQ  the tone's frequency in Hz (default 1000)
+"#
+priv const HELP_MUX: str = r#"usage: podio debug mux [-h] [--out OUT] [--audio-delay-frames N] video audio
+
+debug: put a finished track over a video, as prep's last step does.
+
+  VIDEO + AUDIO ──▶ picture copied, audio replaced ──▶ OUT
+
+OUT defaults to VIDEO_muxed.mov. .mov and .mkv hold the audio as
+24-bit PCM; anything else encodes it to AAC. OUT is as long as
+the picture: audio that ends first is followed by silence.
+
+Prep moves the audio by the take's audio_delay_frames, and this
+moves it only by --audio-delay-frames: give the rig's value to
+get the file prep writes. Nothing is mixed.
+
+positional arguments:
+  video                 the source video (its picture is copied through)
+  audio                 the audio to put over it, e.g. a censored take
+
+options:
+  -h, --help            show this help message and exit
+  --out OUT             output file (default: VIDEO_muxed.mov; .mov/.mkv hold
+                        24-bit PCM, anything else encodes AAC)
+  --audio-delay-frames N
+                        hold the audio back N frames of the picture; negative
+                        brings it forward (default 0; prep uses the rig's
+                        audio_delay_frames)
+"#
+priv const HELP_NORMALIZE: str = r#"usage: podio debug normalize [-h] [--out OUT] audio
+
+debug: decode any audio to 16 kHz mono wav.
+
+  AUDIO ──▶ ffmpeg decode ──▶ OUT, 16 kHz mono
+
+Prep does not need this: detection hands audio to WhisperX
+undecoded. It is for listening to a file the way the ASR hears it.
+
+positional arguments:
+  audio       any file ffmpeg can decode
+
+options:
+  -h, --help  show this help message and exit
+  --out OUT   the wav to write (default: normalized.wav)
+"#

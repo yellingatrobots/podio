@@ -1,0 +1,108 @@
+namespace podio.episode
+
+test "an empty replacement removes only the named take, not its neighbour's comments" {
+    let text = "[takes.'a.b']\nrig='old'\n\n# next\n[takes.other]\nrig='keep'\n"
+    let changed = rewritten(text, "a.b", podio.config.Spec.new(), "audio.toml")?
+    assert changed == "\n# next\n[takes.other]\nrig='keep'\n"
+}
+
+test "write a quoted take once, preserve the template, read the same chain, then leave it alone" {
+    provide { std.sys.MemFs } {
+        let old = "# template — café\r\n[takes]\r\nother={ rig='josh' }\r\n"
+        std.sys.write_text("audio.toml", old)?
+        std.sys.Fs.make_dir_all("rigs")?
+        std.sys.write_text("rigs/josh.toml", "stage=[{name='deesser'}]")?
+        let rigs = podio.rigs.Rigs { directories: ["rigs"] }
+        let original = podio.config.rig_chain(rigs, "josh")?
+        let changed = podio.levers.lever("deess")?.write(original, 0.25)?
+        let name = "josh take 2"
+        let earlier = podio.levers.lever("deess")?.write(original, 0.5)?
+        assert write_take(".", name, "josh", original, earlier)? == .Some("audio.toml")
+        let before = std.sys.Fs.read_text("audio.toml")?
+        assert before ==
+            "${old}\n[takes.\"josh take 2\"]\nrig = \"josh\"\n\n[takes.\"josh take 2\".deesser]\nintensity = 0.5\n"
+        assert std.sys.Fs.read_text("audio.toml.bak")? == old
+        assert write_take(".", name, "josh", original, changed)? == .Some("audio.toml")
+        let text = std.sys.Fs.read_text("audio.toml")?
+        assert text ==
+            "${old}\n[takes.\"josh take 2\"]\nrig = \"josh\"\n\n[takes.\"josh take 2\".deesser]\nintensity = 0.25\n"
+        assert std.sys.Fs.read_text("audio.toml.bak")? == before
+        let take = podio.config.load_take("$name.wav", rigs, .None, .None)?
+        assert same(podio.stages.build_stage(take.chain[0])?.settings.value(),
+            podio.stages.build_stage(changed[0])?.settings.value())
+        std.sys.Fs.remove("audio.toml.bak")?
+        assert write_take(".", name, "josh", original, changed)?.is_none()
+        assert std.sys.Fs.read_text("audio.toml")? == text && !std.sys.Fs.exists("audio.toml.bak")?
+    }
+}
+
+test "rig names cannot escape the directory; all settings and frame delay are written" {
+    provide { std.sys.MemFs } {
+        for name in ["", "../guest", "a b", "a.b", "a/b"] {
+            try {
+                let _ = rig_path("rigs", name, false)?;
+                assert false
+            }
+            catch {
+                podio.config.Invalid { message } => {
+                    assert message.starts_with("a rig is named with letters, digits")
+                },
+                _ => ?
+            }
+        }
+        let path = rig_path("rigs", "alex", false)?
+        assert path == "rigs/alex.toml"
+        let specs = podio.config.specs(podio.config.parse("test", "stage=[{name='gate'}, {name='eq'}]")?, "test")?
+        write_rig(path, specs, 3, "alex.wav")?
+        let data = podio.config.read(path)?
+        assert data.get_int("audio_delay_frames") == .Some(3)
+        assert std.sys.Fs.read_text(path)?.starts_with("# alex: a rig that podio tune wrote, from the take alex.wav.")
+        let stored = podio.config.specs(data, path)?
+        assert stored.len() == specs.len()
+        for index in 0..stored.len() {
+            assert same(stored[index].value(), podio.stages.build_stage(specs[index])?.settings.value())
+        }
+    }
+}
+
+test "reset obsolete stage overrides, keep delay and censor, and refuse split or inline takes without writing" {
+    provide { std.sys.MemFs } {
+        let specs = podio.config.specs(podio.config.parse("test", "stage=[{name='gate'}, {name='deesser'}]")?, "test")?
+        let tuned = podio.levers.lever("deess")?.write(specs, 0.5)?
+        for form in ["takes.josh = { rig = 'josh', audio_delay_frames = 2 }\n",
+            "[takes.josh.gate]\nenabled = true\n\n[takes]\njosh.audio_delay_frames = 2\n"] {
+            std.sys.write_text("audio.toml", form)?
+            try {
+                let _ = write_take(".", "josh", "josh", specs, tuned)?;
+                assert false
+            }
+            catch {
+                podio.config.Invalid { message } => {
+                    assert message.starts_with("audio.toml: [takes.josh] is not written as tables of its own")
+                    assert !message.contains("\n") && message.contains("has written nothing")
+                },
+                _ => ?
+            }
+            assert std.sys.Fs.read_text("audio.toml")? == form && std.sys.Fs.list(".")?.len() == 1
+        }
+        let template = "# [takes.josh]\n# rig = \"josh\"\n\n# [takes.josh.gate]\n# enabled = false"
+        std.sys.write_text("audio.toml", template)?
+        let _ = write_take(".", "josh", "josh", specs, tuned)?
+        assert std.sys.Fs.read_text("audio.toml")? == "$template\n\n[takes.josh.deesser]\nintensity = 0.5\n"
+        let keep = r#"[takes.josh]
+rig = "josh"
+audio_delay_frames = 2
+
+[takes.josh.censor]
+wordlist = "josh_words.toml"
+"#
+        std.sys.write_text("audio.toml", "${keep}\n[takes.josh.gate]\nenabled=true\n")?
+        let _ = write_take(".", "josh", "josh", specs, specs)?
+        assert same(podio.config.read("audio.toml")?, podio.config.parse("test", keep)?)
+    }
+}
+
+test "dotted settings are never silently overwritten" {
+    let text = "takes.guest.rig='old'\n"
+    assert (try rewritten(text, "guest", podio.config.Spec.new(), "audio.toml")).is_err()
+}

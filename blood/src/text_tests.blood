@@ -1,0 +1,16 @@
+namespace podio.text
+
+test "lowercase and strip punctuation from the outside only" {
+    assert normalize("Damn") == "damn"
+    assert normalize("fuck!") == "fuck"
+    assert normalize("...damn,") == "damn"
+    assert normalize("bull-shit") == "bull-shit"
+    assert normalize("!!!") == ""
+}
+
+test "keep Unicode words and underscores, not surrounding marks" {
+    assert normalize("😊_Élan中⚡") == "_élan中"
+    assert normalize("İΣ") == "i̇ς"
+    assert normalize("ΟΣ’Α") == "οσ’α"
+    assert normalize("אְ") == "א"
+}

@@ -1,0 +1,15 @@
+namespace podio.bleep
+
+pub fn render_file(ffmpeg: podio.ffmpeg.Ffmpeg, src: str, manifest: str, dst: str, freq: f64)
+    needs { std.sys.Fs, std.sys.Process, podio.levels.Libm }
+    fails { std.sys.IoError, std.Malformed, Invalid, podio.ffmpeg.Failed } {
+    // Validate the hand-edited list before even opening the take.
+    let spans = parse_spans(manifest, std.sys.Fs.read_text(manifest)?)?
+    let shape = ffmpeg.audio_shape(src)?
+    let encode = if std.text.eq_ignore_ascii_case(podio.path.suffix(dst), ".wav") {
+        ffmpeg.write_pcm(shape, dst)
+    } else { ffmpeg.mux_pcm(src, shape, dst) }
+    let amplitude = podio.levels.tone_amplitude(podio.levels.TONE_LEVEL_DB, 2147483647)
+    let splice = plan(spans, shape.rate, shape.channels, freq, amplitude, FADE_SECONDS)
+    ffmpeg.stream(src, encode, shape, splice)?
+}

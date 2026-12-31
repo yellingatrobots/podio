@@ -1,0 +1,116 @@
+namespace podio.cli
+
+priv fn clean(args: Args) needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random,
+    podio.levels.Libm }
+    fails { std.sys.IoError, std.Malformed, podio.ffmpeg.Failed, podio.config.Invalid } {
+    let rigs = args.rigs()?
+    let models = args.models()
+    let takes = [podio.config.load_take(path, rigs, args.get("rig"), .None)? for path in args.files()]
+    for take in takes { podio.stages.check_chain(take.chain, models)? }
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    for take in takes {
+        if args.has("dry-run") {
+            let (_, chain) = podio.clean.measure_chain(ffmpeg, take, models)?
+            std.sys.Stdio.eprintln("${podio.clean.label(take.name)} chain $chain")
+            continue
+        }
+        let out = podio.path.sibling(take.source, "${take.name}_cleaned.wav")
+        let partial = podio.ffmpeg.partial(out)
+        let tmp = podio.path.temporary()?
+        try {
+            let _ = podio.clean.process(ffmpeg, take, models, tmp, partial)?
+            podio.ffmpeg.publish(out)?
+        } catch {
+            error => {
+                std.sys.Fs.remove_tree(tmp)?;
+                podio.ffmpeg.discard(partial)?;
+                fail error
+            }
+        }
+        std.sys.Fs.remove_tree(tmp)?
+        print("wrote $out")?
+    }
+}
+
+priv fn detect(args: Args) needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random,
+    std.sys.Clock,
+    std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, podio.ffmpeg.Failed, podio.wordlist.Invalid,
+    podio.transcribe.Failed } {
+    let list = args.rules()?
+    let (transcript, manifest) = podio.censor.detect(podio.ffmpeg.Ffmpeg.new(), podio.transcribe.Adapter.new(),
+        args.operands[0], list, args.detection, podio.censor.threads())?
+    let out = args.path("out") ?? "manifest.json"
+    let stem = podio.path.stem(out)
+    let name = stem.strip_suffix("_manifest") ?? stem.clone()
+    let audit = podio.path.sibling(out, "${name}_transcript.json")
+    let edits = manifest.to_json(2)?
+    let words = transcript.to_json(2)?
+    let first = podio.ffmpeg.partial(out)
+    let second = podio.ffmpeg.partial(audit)
+    try {
+        std.sys.write_text(first, edits)?
+        std.sys.write_text(second, words)?
+        podio.ffmpeg.publish(audit)?
+        podio.ffmpeg.publish(out)?
+    } catch {
+        error => {
+            podio.ffmpeg.discard(first)?;
+            podio.ffmpeg.discard(second)?;
+            fail error
+        }
+    }
+    print("wrote $out (${manifest.spans.len()} span(s) to bleep) and $audit (${transcript.words.len()} words)")?
+}
+
+priv fn bleep(ffmpeg: podio.ffmpeg.Ffmpeg, source: str, manifest: str, out: str, freq: f64)
+    needs { std.sys.Process, std.sys.Fs, podio.levels.Libm }
+    fails { std.sys.IoError, std.Malformed, podio.bleep.Invalid, podio.ffmpeg.Failed } {
+    let partial = podio.ffmpeg.partial(out)
+    try {
+        podio.bleep.render_file(ffmpeg, source, manifest, partial, freq)?
+        podio.ffmpeg.publish(out)?
+    } catch {
+        error => {
+            podio.ffmpeg.discard(partial)?;
+            fail error
+        }
+    }
+}
+
+priv fn debug_audio(args: Args) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, podio.levels.Libm }
+    fails { std.sys.IoError, std.Malformed, podio.bleep.Invalid, podio.ffmpeg.Failed } {
+    let ffmpeg = podio.ffmpeg.Ffmpeg.new()
+    let source = podio.path.clean(args.operands[0])
+    let default_out = match args.command {
+        "bleep" => "censored.wav",
+        "normalize" => "normalized.wav",
+        _ => podio.path.sibling(source, "${podio.path.stem(source)}_muxed.mov")
+    }
+    let out = args.path("out") ?? default_out.clone()
+    if args.command == "bleep" {
+        bleep(ffmpeg, source, podio.path.clean(args.operands[1]), out, args.freq)?
+    } else {
+        let partial = podio.ffmpeg.partial(out)
+        try {
+            if args.command == "normalize" {
+                let _ = podio.ffmpeg.run(ffmpeg.normalize(source, partial, podio.ffmpeg.ASR_RATE))?
+            } else {
+                let delay = if args.frames == 0 { 0.0 } else { args.frames.to_f64() / ffmpeg.frame_rate(source)? }
+                if args.frames != 0 {
+                    let milliseconds = podio.clean.signed(delay * 1000.0)
+                    std.sys.Stdio.eprintln("audio delayed ${args.frames} frame(s), $milliseconds ms")
+                }
+                ffmpeg.encode_video(source, podio.path.clean(args.operands[1]), partial, delay, "")?
+            }
+            podio.ffmpeg.publish(out)?
+        } catch {
+            error => {
+                podio.ffmpeg.discard(partial)?;
+                fail error
+            }
+        }
+    }
+    let shown = if args.command == "mux" { out } else { args.get("out") ?? default_out }
+    print("wrote $shown")?
+}

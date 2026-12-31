@@ -1,0 +1,28 @@
+namespace podio.speech
+
+test "knocks and silence do not make a word" {
+    provide { podio.levels.Libm } {
+        let silence = Vec.filled(100, std.f64.NEG_INFINITY)
+        let voice = silence.clone()
+        for window in 40..44 { voice[window] = -20.0 }
+        assert speech_bounds(silence, voice, 48000)?.is_none()
+        assert speech_level(silence) == std.f64.NEG_INFINITY
+        assert (try speech_bounds(voice, silence, 47000)).is_err()
+    }
+}
+
+test "stop closure, continuous soft tail, handles and a partial last window" {
+    provide { podio.levels.Libm } {
+        let voice = Vec.filled(100, -90.0f64)
+        for window in 50..90 { voice[window] = -20.0 }
+        let full = voice.clone()
+        full[37] = -28.0
+        full[36] = -45.0
+        full[30] = -45.0
+        let .Some(bounds) = speech_bounds(full, voice, 47999)? else {
+            assert false;
+            return
+        }
+        assert bounds.start == 0.26 && bounds.end == 0.999
+    }
+}

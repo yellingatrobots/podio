@@ -1,0 +1,14 @@
+namespace podio.autotune
+
+test "a proposal keeps hand-set stages and can be proposed again without changes" {
+    let profile = podio.profile.Profile { floor_db: -50.0, speech_db: -24.0, room_db: .None, soft_db: .Some(-33.8),
+        true_peak_db: 0.1, tone: Map.new(), ess_db: -10.0, spread_db: .None, excerpts: Map.new() }
+    let chain = podio.config.specs(podio.config.parse("test",
+        "stage=[{name='gate'}, {name='afftdn'}, {name='deesser', intensity=0.1}]")?, "test")?
+    let first = propose(profile, chain, ["deesser"])?
+    assert first.warnings.len() == 1 && first.reasons.len() == 5
+    assert podio.config.toml_value(setting(first.chain[0], "threshold_db")) == "\"floor+14\""
+    assert podio.stages.num(first.chain[2], "intensity") == 0.1
+    assert propose(profile, first.chain, ["deesser"])?.reasons.is_empty()
+    assert set_stages(first.chain, chain)?.len() == 2
+}

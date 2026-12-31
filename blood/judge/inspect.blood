@@ -1,0 +1,69 @@
+namespace podio.judge
+
+// Probe the same operations as the CLI without exposing test-only flags in
+// podio. The integration tests need the actual defaults and hidden pair order.
+@derive(std.Json)
+priv struct Description { name: str, purpose: str, harm: str }
+
+priv fn glossary() -> str fails { podio.config.Invalid } {
+    let levers: Vec<Description> = []
+    let words = Map.new<str, str>()
+    for name in podio.levers.NAMES {
+        let lever = podio.levers.lever(name)?
+        levers.push(Description { name: name.clone(), purpose: lever.purpose, harm: lever.harm })
+    }
+    for word in podio.levers.WORDS {
+        let complaint = podio.levers.complaint(word)?
+        words.insert(word.clone(), complaint.heard)
+    }
+    "[${std.json.encode(levers)},${std.json.encode(words)}]"
+}
+
+@derive(std.Json)
+priv struct ChainRequest { @std.Json(raw) chain: str }
+@derive(std.Json)
+priv struct ProposalRequest { @std.Json(raw) chain: str, profile: podio.profile.Profile }
+@derive(std.Json)
+priv struct ReadRequest { @std.Json(raw) chain: str, lever: str, floor: f64 }
+@derive(std.Json)
+priv struct WriteRequest { @std.Json(raw) chain: str, lever: str, value: f64 }
+
+priv fn inspect(name: str, line: str) -> str fails { std.json.Bad, podio.config.Invalid } {
+    match name {
+        "settings" => {
+            let input = std.json.decode<ChainRequest>(line)?
+            let built: Vec<podio.config.Spec> = []
+            for spec in podio.session.read_chain(input.chain)? {
+                let stage = podio.stages.build_stage(spec)?
+                built.push(stage.settings)
+            }
+            podio.session.chain_json(built)
+        },
+        "proposal" => {
+            let input = std.json.decode<ProposalRequest>(line)?
+            let chain = podio.session.read_chain(input.chain)?
+            let offer = podio.autotune.propose(input.profile, chain, [])?
+            let candidate = podio.session.chain_json(offer.chain)
+            let reasons = std.json.encode(offer.reasons)
+            let warnings = std.json.encode(offer.warnings)
+            let clipped = podio.tune.measurements(input.profile).clipped
+            "[$candidate,$reasons,$warnings,$clipped]"
+        },
+        "read" => {
+            let input = std.json.decode<ReadRequest>(line)?
+            let chain = podio.session.read_chain(input.chain)?
+            let lever = podio.levers.lever(input.lever)?
+            std.json.encode(lever.read(chain, floor_db: input.floor)?)
+        },
+        "write" => {
+            let input = std.json.decode<WriteRequest>(line)?
+            let chain = podio.session.read_chain(input.chain)?
+            let lever = podio.levers.lever(input.lever)?
+            podio.session.chain_json(lever.write(chain, input.value)?)
+        },
+        _ => {
+            assert false
+            ""
+        }
+    }
+}

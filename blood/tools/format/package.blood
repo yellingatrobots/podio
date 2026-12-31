@@ -1,0 +1,5 @@
+Package {
+    name: "format"
+    entry: "format.main"
+    caps: [.Env, .Fs, .Stdio]
+}

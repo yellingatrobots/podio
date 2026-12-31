@@ -1,0 +1,24 @@
+namespace podio.session
+
+test "undo restores the exact same order and the initial event cannot be undone" {
+    let profile = podio.profile.Profile { floor_db: -60.0, speech_db: -25.0, room_db: .None, soft_db: .None,
+        true_peak_db: -2.0, tone: Map.new(), ess_db: -10.0, spread_db: .None, excerpts: Map.new() }
+    let chain = podio.config.specs(podio.config.parse("test", "stage=[{name='eq'}]")?, "test")?
+    let session = Session { profile, chain, seed: 868, events: [.Heard(["boxy"])] }
+    assert (try session.undo()).is_err()
+    session.events.push(.Picked("box"))
+    let .Some(pair) = replay(session)?.pair else {
+        assert false;
+        return
+    }
+    session.events.push(answer("second")?)
+    assert replay(session)?.answers == 1
+    session.undo()?
+    let .Some(again) = replay(session)?.pair else {
+        assert false;
+        return
+    }
+    assert chain_json(pair.first) == chain_json(again.first)
+    assert chain_json(pair.second) == chain_json(again.second)
+    assert chain_json(pair.first) != chain_json(pair.second)
+}

@@ -1,0 +1,72 @@
+namespace podio.capture
+
+test "OpenAL names stop at the input error; Pulse keeps specs, names and the system default, not video" {
+    let listing = r#"[in#0 @ 0x1] List of OpenAL capture devices on this system:
+[in#0 @ 0x1]   airmax
+[in#0 @ 0x1]   USB Digital Audio
+[in#0 @ 0x1]   RØDE PodMic USB
+Error opening input file ."#
+    let devices = parse_openal(listing)?
+    assert devices.len() == 3
+    let names = ["airmax", "USB Digital Audio", "RØDE PodMic USB"]
+    for index in 0..3 {
+        assert devices[index].index == index && devices[index].spec == names[index] &&
+            devices[index].name == names[index] &&
+            !devices[index].is_default
+    }
+    assert parse_openal("[in#0] List of OpenAL capture devices on this system:\n")?.is_empty()
+    let .Err(missing) = try parse_openal("Unknown input format: 'openal'") else {
+        assert false;
+        return
+    }
+    assert missing.message.contains("OpenAL")
+    let sources = parse_sources(r#"Auto-detected sources for pulse:
+* alsa_input.pci-0000_00_1f.3.analog-stereo [Built-in Audio Analog Stereo] (audio)
+  alsa_input.usb-RODE_PodMic_USB-00.mono-fallback [RØDE PodMic USB] (audio)
+  /dev/video0 [Integrated Camera] (video)"#)?
+    assert sources.len() == 2 && sources[0].index == 0 && sources[1].index == 1
+    assert sources[0].spec == "alsa_input.pci-0000_00_1f.3.analog-stereo" && sources[0].is_default
+    assert sources[0].name == "Built-in Audio Analog Stereo" && !sources[1].is_default
+    assert sources[1].spec == "alsa_input.usb-RODE_PodMic_USB-00.mono-fallback" && sources[1].name == "RØDE PodMic USB"
+    let list = Listing { backend: "pulse", devices: sources }
+    assert list.resolve(.Some("1"))? == "alsa_input.usb-RODE_PodMic_USB-00.mono-fallback"
+    let .Err(gone) = try list.resolve(.Some("7")) else {
+        assert false;
+        return
+    }
+    assert gone.message.contains("no device 7")
+}
+
+test "never fall back to avfoundation; a failed sound server can fall through to ALSA" {
+    let list = " D  avfoundation    input\n  E openal    output\n D  lavfi    virtual\n"
+    let .Err(mac) = try backends("darwin", list) else {
+        assert false;
+        return
+    }
+    assert mac.message.contains("OpenAL")
+    let .Err(linux) = try backends("linux", list) else {
+        assert false;
+        return
+    }
+    assert linux.message.contains("record")
+    let .Err(other) = try backends("win32", list) else {
+        assert false;
+        return
+    }
+    assert other.message.contains("win32")
+    let available = "${list} D  openal    input\n D  alsa    in\n DE pulse    in/out\n"
+    assert backends("darwin", available)? == ["openal"]
+    assert backends("linux", available)? == ["openal", "pulse", "alsa"]
+    assert backends("linux", " D  alsa    in")? == ["alsa"]
+    let error = "Cannot list sources: Connection refused"
+    let mic = "* hw:0 [RØDE PodMic USB] (audio)"
+    let found = enumerate(["pulse", "alsa"]) { b => if b == "pulse" { error.clone() } else { mic.clone() } }?
+    assert found.backend == "alsa" && found.devices.len() == 1 && found.devices[0].name == "RØDE PodMic USB"
+    assert enumerate(["pulse", "alsa"]) { _ => mic.clone() }?.backend == "pulse"
+    let .Err(all_failed) = try enumerate(["pulse", "alsa"]) { _ => error.clone() } else {
+        assert false;
+        return
+    }
+    assert all_failed.message.contains("pulse") && all_failed.message.contains("alsa") &&
+        all_failed.message.contains(error)
+}

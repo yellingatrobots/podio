@@ -1,0 +1,85 @@
+namespace podio.levels
+
+pub const TARGET_LUFS: f64 = -16.0
+pub const TRUE_PEAK_LIMIT_DB: f64 = -1.0
+pub const TARGET_TOLERANCE_LU: f64 = 1.0
+pub const LIMITER_CEILING_DB: f64 = -1.5
+pub const SETTLED_LU: f64 = 0.2
+// The sine's peak sits 20 log10(sqrt(2)) above its RMS. Put its peak
+// near the delivery level, not up against the limiter.
+pub const TONE_LEVEL_DB: f64 = TARGET_LUFS - 3.0
+priv const SINE_PEAK_OVER_RMS_DB: f64 = 3.0102999566398120
+
+@derive(Copy)
+pub struct Measured {
+    pub floor_db: f64
+    pub integrated_lufs: Option<f64> = .None
+    pub true_peak_db: Option<f64> = .None
+}
+
+@derive(Show)
+pub struct Invalid { pub message: str }
+
+pub enum Decibels { Number(f64), Text(str) }
+
+// Use the host libm just as Python does. Blood's pow is within one ulp
+// but not identical (e.g. at -92.24942064098971 dB).
+pub shareable extern service Libm {
+    fn pow(base: f64, exponent: f64) -> f64 = "pow"
+    fn sin(radians: f64) -> f64 = "sin"
+    fn log10(value: f64) -> f64 = "log10"
+}
+
+pub fn db_to_linear(decibels: f64) -> f64 needs { Libm } { Libm.pow(10.0, decibels / 20.0) }
+
+// Python float() allows underscores between digits, but not adjacent
+// to the sign, exponent marker, decimal point or another underscore.
+pub fn number(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.contains("_") {
+        for index in 0..trimmed.len() {
+            if trimmed.byte(index) != '_' { continue }
+            if index == 0 || index + 1 == trimmed.len() || !std.text.is_ascii_digit(trimmed.byte(index - 1)) ||
+                !std.text.is_ascii_digit(trimmed.byte(index + 1)) { return .None }
+        }
+        return (try std.num.parse_f64(trimmed.replace("_", ""))).ok()
+    }
+    (try std.num.parse_f64(trimmed)).ok()
+}
+
+pub fn resolve_db(value: Decibels, measured: Measured) -> f64 fails { Invalid } {
+    let input = match value {
+        .Number(decibels) => return decibels,
+        .Text(reference) => reference.clone()
+    }
+    let text = input.replace(" ", "")
+    if number(text) is .Some(decibels) { return decibels }
+    let pattern = try { regex.Matcher.compile(r#"^([a-z_]+)(?:\s*([+-])\s*([\d.]+))?$"#, .{})? }
+    catch {
+        regex.Refused { why, .. } => fail Invalid { message: why }
+    }
+    let .Some(captures) = pattern.captures(text) else {
+        let expected = "expected a number or a reference like 'floor+12'"
+        fail Invalid { message: "cannot read ${podio.text.repr(input)} as a dB value; $expected" }
+    }
+    let name = captures.text(text, 1) ?? ""
+    if name != "floor" {
+        fail Invalid { message: "unknown reference '$name' in auto value; only 'floor' is available" }
+    }
+    let .Some(offset) = captures.text(text, 3) else { return measured.floor_db }
+    let .Some(adjustment) = number(offset) else {
+        fail Invalid { message: "could not convert string to float: '$offset'" }
+    }
+    if captures.text(text, 2) == .Some("+") { measured.floor_db + adjustment } else { measured.floor_db - adjustment }
+}
+
+pub fn tone_amplitude(decibels: f64, full_scale: i64) -> i64 needs { Libm } {
+    let peak = db_to_linear(decibels + SINE_PEAK_OVER_RMS_DB) * full_scale.to_f64()
+    std.num.min(full_scale, peak.round_ties_even().to_i64())
+}
+
+pub fn delivery_gain(lufs: f64) -> f64 { TARGET_LUFS - lufs }
+pub fn delivery_settled(lufs: f64) -> bool { delivery_gain(lufs).abs() <= SETTLED_LU }
+pub fn meets_delivery(lufs: f64, peak: f64) -> bool {
+    delivery_gain(lufs).abs() <= TARGET_TOLERANCE_LU && peak <= TRUE_PEAK_LIMIT_DB
+}

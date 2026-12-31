@@ -1,0 +1,312 @@
+namespace podio.stages
+
+pub const BAND_EXAMPLE: str = "[{ f = 250, width = 1.2, gain_db = -3 }, { f = 3500, width = 0.9, gain_db = 2.5 }]"
+
+@derive(Copy)
+pub enum Kind { Highpass, Afftdn, RNNoise, Gate, Equalizer, Compressor, Deesser }
+
+pub struct Stage { pub kind: Kind, pub settings: podio.config.Spec }
+
+// Constraints mirror the ffmpeg filters. A missing bound on an otherwise
+// bounded field means the stage accepts the whole range in that direction.
+priv enum Rule {
+    Number { initial: Option<f64>, low: f64, high: f64, positive: bool = false },
+    Flag(bool), Decibels(str), Text(str), Bands
+}
+priv struct Field { key: str, rule: Rule }
+
+priv fn number(key: str, initial: f64, low: f64, high: f64) -> Field {
+    Field { key: key.clone(), rule: .Number { initial: .Some(initial), low, high } }
+}
+priv fn positive(key: str, initial: Option<f64>, high: f64) -> Field {
+    Field { key: key.clone(), rule: .Number { initial, low: 0.0, high, positive: true } }
+}
+
+priv fn schema(kind: Kind) -> Vec<Field> {
+    match kind {
+        .Highpass => [positive("f", .Some(80.0), 999999.0)],
+        .Afftdn => [Field { key: "noise_floor_db", rule: .Decibels("floor") },
+            number("reduction_db", 12.0, 0.01, 97.0), Field { key: "track_noise", rule: .Flag(true) }],
+        .RNNoise => [Field { key: "model", rule: .Text("lq") }],
+        .Gate => [Field { key: "threshold_db", rule: .Decibels("floor+12") },
+            number("range_db", -40.0, std.f64.NEG_INFINITY, 0.0), number("ratio", 6.0, 1.0, 9000.0),
+            number("attack_ms", 5.0, 0.01, 9000.0), number("release_ms", 250.0, 0.01, 9000.0)],
+        .Equalizer => [Field { key: "bands", rule: .Bands }],
+        .Compressor => [number("threshold_db", -18.0, -60.0, 0.0), number("ratio", 3.0, 1.0, 20.0),
+            number("attack_ms", 5.0, 0.01, 2000.0), number("release_ms", 60.0, 0.01, 9000.0)],
+        .Deesser => [number("intensity", 0.4, 0.0, 1.0), number("frequency", 0.5, 0.0, 1.0),
+            number("max_reduction", 0.5, 0.0, 1.0)]
+    }
+}
+
+priv fn band_schema() -> Vec<Field> {
+    [positive("f", .None, 999999.0), positive("width", .Some(1.0), 99999.0),
+        Field { key: "gain_db", rule: .Number { initial: .None, low: -900.0, high: 900.0 } }]
+}
+
+priv fn as_number(setting: toml.Value) -> Option<f64> {
+    match setting {
+        .Float(number) => .Some(number),
+        .Int(integer) => .Some(integer.to_f64()),
+        .Bool(flag) => .Some(if flag { 1.0 } else { 0.0 }),
+        .Str(text) => podio.levels.number(text),
+        _ => .None
+    }
+}
+
+priv fn as_flag(setting: toml.Value) -> Option<bool> {
+    if setting is .Str(text) {
+        return match std.text.ascii_lower_str(text) {
+            "0" | "no" | "n" | "false" | "f" | "off" => .Some(false),
+            "1" | "yes" | "y" | "true" | "t" | "on" => .Some(true),
+            _ => .None
+        }
+    }
+    let number = as_number(setting)?
+    if number == 0.0 { .Some(false) } else if number == 1.0 { .Some(true) } else { .None }
+}
+
+priv fn initial(rule: Rule) -> Option<toml.Value> {
+    match rule {
+        .Flag(flag) => .Some(.Bool(flag)),
+        .Text(text) | .Decibels(text) => .Some(.Str(text.clone())),
+        .Bands => .Some(.Array([])),
+        .Number { initial, .. } => {
+            if initial is .Some(number) { .Some(.Float(number)) } else { .None }
+        }
+    }
+}
+
+priv fn checked_bands(input: toml.Value, key: str, mut errors: Vec<str>) -> Option<toml.Value> {
+    let .Array(items) = input else {
+        errors.push("$key: Input should be a valid list")
+        return .None
+    }
+    let bands: Vec<toml.Value> = []
+    for index in 0..items.len() {
+        if !(items[index] is .Table(_)) {
+            errors.push("$key.$index: Input should be a valid dictionary or instance of Band")
+            continue
+        }
+        let spec = podio.config.Spec.from_table(items[index])
+        let band = validate(spec, band_schema(), "$key.$index.", mut errors)
+        bands.push(band.value())
+    }
+    .Some(.Array(bands))
+}
+
+priv fn checked(input: toml.Value, rule: Rule, key: str, mut errors: Vec<str>) -> Option<toml.Value> {
+    match rule {
+        .Number { low, high, positive, .. } => {
+            let .Some(number) = as_number(input) else {
+                let more = if input is .Str(_) { ", unable to parse string as a number" } else { "" }
+                errors.push("$key: Input should be a valid number$more")
+                return .None
+            }
+            if positive && number <= 0.0 { errors.push("$key: Input should be greater than 0") }
+            else if number < low {
+                errors.push("$key: Input should be greater than or equal to ${podio.text.general(low)}")
+            } else if number > high || number.is_nan() {
+                errors.push("$key: Input should be less than or equal to ${podio.text.general(high)}")
+            }
+            .Some(.Float(number))
+        },
+        .Flag(_) => {
+            if as_flag(input) is .Some(flag) { return .Some(.Bool(flag)) }
+            let more = if input is .Table(_) | .Array(_) { "" } else { ", unable to interpret input" }
+            errors.push("$key: Input should be a valid boolean$more")
+            .None
+        },
+        .Text(_) => {
+            if input is .Str(_) { return .Some(input.clone()) }
+            errors.push("$key: Input should be a valid string")
+            .None
+        },
+        .Decibels(_) => {
+            if input is .Str(text) {
+                try { let _ = podio.levels.resolve_db(.Text(text.clone()), floor_db: 0.0)? }
+                catch {
+                    podio.levels.Invalid { message } => errors.push("$key: $message")
+                }
+                return .Some(input.clone())
+            }
+            if as_number(input) is .Some(number) { return .Some(.Float(number)) }
+            errors.push("$key.float: Input should be a valid number")
+            errors.push("$key.str: Input should be a valid string")
+            .None
+        },
+        .Bands => checked_bands(input, key, mut errors)
+    }
+}
+
+// Collect every error, in declaration order followed by unknown settings.
+priv fn validate(spec: podio.config.Spec, fields: Vec<Field>, prefix: str, mut errors: Vec<str>) -> podio.config.Spec {
+    let out = podio.config.Spec.new()
+    let seen = Set.new<str>()
+    for field in fields {
+        let key = "$prefix${field.key}"
+        let _ = seen.insert(field.key.clone())
+        if spec.fields.get_view(field.key) is .Some(input) {
+            if checked(input, field.rule, key, mut errors) is .Some(value) {
+                out.fields.insert(field.key.clone(), value.clone())
+            }
+        } else if initial(field.rule) is .Some(value) { out.fields.insert(field.key.clone(), value.clone()) }
+        else { errors.push("$key: Field required") }
+    }
+    for key in spec.fields.keys_view() {
+        if !seen.contains(key) { errors.push("unknown setting $prefix$key") }
+    }
+    out
+}
+
+pub fn build_stage(spec: podio.config.Spec) -> Stage fails { podio.config.Invalid } {
+    let setting = spec.fields.get_view("name")
+    let name = if setting is .Some(.Str(text)) { text.clone() } else { "" }
+    let kind: Kind = match name {
+        "highpass" => .Highpass,
+        "afftdn" => .Afftdn,
+        "rnnoise" => .RNNoise,
+        "gate" => .Gate,
+        "eq" => .Equalizer,
+        "compressor" => .Compressor,
+        "deesser" => .Deesser,
+        _ => {
+            let text = if setting is .Some(value) { podio.config.repr(value) } else { "None" }
+            let available = "afftdn, compressor, deesser, eq, gate, highpass, rnnoise"
+            fail podio.config.Invalid { message: "unknown stage $text; available stages are: $available" }
+        }
+    }
+    let enabled = !(kind is .RNNoise | .Equalizer)
+    let fields: Vec<Field> = [
+        Field { key: "enabled", rule: .Flag(enabled) },
+        Field { key: "name", rule: .Text(name.clone()) }
+    ]
+    fields.append_move(schema(kind))
+    let errors: Vec<str> = []
+    let settings = validate(spec, fields, "", mut errors)
+    if !errors.is_empty() {
+        let problems = std.text.join(errors, "; ")
+        fail podio.config.Invalid { message: "stage $name: $problems" }
+    }
+    Stage { kind, settings }
+}
+
+pub fn num(settings: podio.config.Spec, key: str) -> f64 {
+    let .Some(.Float(number)) = settings.fields.get_view(key) else {
+        assert false;
+        return std.f64.NAN
+    }
+    number
+}
+pub fn flag(settings: podio.config.Spec, key: str) -> bool {
+    let .Some(.Bool(enabled)) = settings.fields.get_view(key) else {
+        assert false;
+        return false
+    }
+    enabled
+}
+pub fn decibels(settings: podio.config.Spec, key: str, measured: podio.levels.Measured) -> f64 {
+    let setting = settings.fields.get_view(key)
+    if setting is .Some(.Float(number)) { return number }
+    let .Some(.Str(reference)) = setting else {
+        assert false
+        return std.f64.NAN
+    }
+    podio.levels.resolve_db(.Text(reference.clone()), measured) ?? {
+        assert false
+        return std.f64.NAN
+    }
+}
+
+priv fn formatted(settings: podio.config.Spec, key: str) -> str { podio.text.general(num(settings, key)) }
+priv fn linear(level: f64) -> str needs { podio.levels.Libm } {
+    podio.text.trim_decimal(std.text.fmt_f64_fixed_ties_even(podio.levels.db_to_linear(level), 5))
+}
+
+// Block denoisers give audio back late at 48 kHz. Flush the last block
+// then trim the same number of samples from the start to preserve sync.
+priv fn on_time(fragment: str, late: u64) -> str {
+    "apad=pad_len=$late,$fragment,atrim=start_sample=$late,asetpts=PTS-STARTPTS"
+}
+
+// The gate and compressor share these three settings, not the threshold units.
+priv fn dynamics(settings: podio.config.Spec) -> str {
+    let ratio = formatted(settings, "ratio")
+    let attack = formatted(settings, "attack_ms")
+    let release = formatted(settings, "release_ms")
+    "ratio=$ratio:attack=$attack:release=$release"
+}
+
+priv fn equalizer(settings: podio.config.Spec) -> str {
+    let .Some(.Array(bands)) = settings.fields.get_view("bands") else {
+        assert false
+        return ""
+    }
+    let filters: Vec<str> = []
+    for item in bands {
+        let band = podio.config.Spec.from_table(item)
+        let frequency = formatted(band, "f")
+        let width = formatted(band, "width")
+        let gain = formatted(band, "gain_db")
+        filters.push("equalizer=f=$frequency:t=q:w=$width:g=$gain")
+    }
+    std.text.join(filters, ",")
+}
+
+pub fn Stage.filter(stage: Stage, measured: podio.levels.Measured, models: str) -> str
+    needs { std.sys.Fs, podio.levels.Libm } fails { podio.config.Invalid, std.sys.IoError } {
+    let settings = stage.settings
+    match stage.kind {
+        .Highpass => "highpass=f=${formatted(settings, "f")}",
+        .Afftdn => {
+            let floor = podio.text.general(decibels(settings, "noise_floor_db", measured).clamp(-80.0, -20.0))
+            let track = if flag(settings, "track_noise") { "1" } else { "0" }
+            on_time("afftdn=nf=$floor:nr=${formatted(settings, "reduction_db")}:tn=$track", 1200)
+        },
+        .RNNoise => {
+            let .Some(.Str(name)) = settings.fields.get_view("model") else {
+                assert false;
+                return ""
+            }
+            let path = podio.path.join(models, "$name.rnnn")
+            if !podio.path.is_kind(path, .File)? {
+                let hint = "set $$RNNOISE_MODELS to the directory holding the .rnnn files, or pass --rnnoise-models"
+                fail podio.config.Invalid { message: "no RNNoise model at $path; $hint" }
+            }
+            on_time("arnndn=m=$path", 480)
+        },
+        .Gate => {
+            let threshold = linear(decibels(settings, "threshold_db", measured))
+            let range = linear(num(settings, "range_db"))
+            "agate=threshold=$threshold:range=$range:${dynamics(settings)}"
+        },
+        .Equalizer => equalizer(settings),
+        .Compressor => "acompressor=threshold=${formatted(settings, "threshold_db")}dB:${dynamics(settings)}",
+        .Deesser => {
+            let intensity = formatted(settings, "intensity")
+            let frequency = formatted(settings, "frequency")
+            let reduction = formatted(settings, "max_reduction")
+            "deesser=i=$intensity:f=$frequency:m=$reduction"
+        }
+    }
+}
+
+pub fn build_chain(specs: Vec<podio.config.Spec>, measured: podio.levels.Measured, models: str) -> str
+    needs { std.sys.Fs, podio.levels.Libm } fails { podio.config.Invalid, std.sys.IoError } {
+    let stages: Vec<Stage> = []
+    for spec in specs {
+        let stage = build_stage(spec)?
+        if flag(stage.settings, "enabled") { stages.push(stage) }
+    }
+    let fragments: Vec<str> = []
+    for stage in stages {
+        let fragment = stage.filter(measured, models)?
+        if !fragment.is_empty() { fragments.push(fragment) }
+    }
+    std.text.join(fragments, ",")
+}
+
+pub fn check_chain(specs: Vec<podio.config.Spec>, models: str)
+    needs { std.sys.Fs, podio.levels.Libm } fails { podio.config.Invalid, std.sys.IoError } {
+    let _ = build_chain(specs, podio.levels.Measured { floor_db: -60.0 }, models)?
+}

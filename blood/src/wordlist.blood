@@ -1,0 +1,189 @@
+namespace podio.wordlist
+
+@derive(Show)
+pub struct Invalid { pub message: str }
+
+priv struct Phrase { term: str, tokens: Vec<str> }
+priv struct Stem { term: str, norm: str, length: u64 }
+
+pub struct WordList {
+    priv exact: Map<str, str>
+    priv phrases: Vec<Phrase>
+    priv allow: Set<str>
+    priv stems: Vec<Stem>
+}
+
+priv fn strings(move value: toml.Value, key: str) -> Vec<str> fails { Invalid } {
+    let message = "$key must be a list of words in quotes"
+    let .Array(items) = move value else { fail Invalid { message } }
+    let result: Vec<str> = []
+    for item in move items {
+        let .Str(text) = move item else { fail Invalid { message } }
+        result.push(text)
+    }
+    result
+}
+
+// Like str.split(), split on runs of Unicode whitespace; do not throw
+// away an empty *normalized* word (it could match stray punctuation).
+priv fn tokens(term: str, key: str) -> Vec<str> fails { Invalid } {
+    let result: Vec<str> = []
+    let start = 0u64
+    for(offset, character) in std.text.char_indices(term) {
+        if std.text.is_whitespace(character) || (character >= 28 && character <= 31) {
+            if offset > start { result.push(podio.text.normalize(term[start..offset])) }
+            start = offset + std.text.decode_char(term, offset).len
+        }
+    }
+    if start < term.len() { result.push(podio.text.normalize(term[start..term.len()])) }
+    if result.is_empty() || result.contains("") {
+        fail Invalid { message: "$key: ${podio.text.repr(term)} has a word with no letters or digits" }
+    }
+    result
+}
+
+pub fn parse(source: str) -> WordList fails { Invalid } {
+    let data = try { podio.config.parse("", source)? } catch {
+        podio.config.Invalid { message } => fail Invalid { message }
+    }
+    let .Table(entries) = data else { fail Invalid { message: "expected a table" } }
+    let unknown: Vec<str> = []
+    for entry in entries {
+        if entry.key != "allowlist" && entry.key != "stems" && entry.key != "terms" { unknown.push(entry.key.clone()) }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let keys = std.text.join(unknown, ", ")
+        fail Invalid { message: "unknown setting $keys; expected allowlist, stems, terms" }
+    }
+    let .Some(required) = data.get("terms") else {
+        fail Invalid { message: "no terms: a wordlist lists the terms to censor" }
+    }
+    let allow = Set.new<str>()
+    let allowed = data.get("allowlist") ?? toml.Value.Array([])
+    for term in strings(move allowed, "allowlist")? {
+        let parts = tokens(term, "allowlist")?
+        for part in move parts { let _ = allow.insert(part) }
+    }
+    let exact = Map.new<str, str>()
+    let phrases: Vec<Phrase> = []
+    let terms = strings(move required, "terms")?
+    for term in move terms {
+        let parts = tokens(term, "terms")?
+        if parts.len() > 1 { phrases.push(Phrase { term, tokens: parts }) }
+        else { exact.insert(parts[0].clone(), term) }
+    }
+    let stems: Vec<Stem> = []
+    let names = strings(data.get("stems") ?? toml.Value.Array([]), "stems")?
+    for term in move names {
+        let parts = tokens(term, "stems")?
+        if parts.len() != 1 { fail Invalid { message: "stems: ${podio.text.repr(term)} is not one word" } }
+        stems.push(Stem { term, norm: parts[0].clone(), length: std.text.char_count(parts[0]) })
+    }
+    // Longest first, preserving the file order for equal lengths.
+    phrases.sort_by { a, b => b.tokens.len().cmp(a.tokens.len()) }
+    stems.sort_by { a, b => b.length.cmp(a.length) }
+    WordList { exact, phrases, allow, stems }
+}
+
+pub fn from_file(path: str) -> WordList needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    try { parse(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Invalid { message: "no wordlist at $path" },
+        Invalid { message } => fail Invalid { message: "$path: $message" },
+        _ => ?
+    }
+}
+
+priv fn matches(phrase: Phrase, norms: Vec<podio.text.Token>, word_index: u64, allow: Set<str>) -> bool {
+    if phrase.tokens.len() > norms.len() - word_index { return false }
+    for offset in 0..phrase.tokens.len() {
+        if norms[word_index + offset].norm != phrase.tokens[offset] ||
+            allow.contains(phrase.tokens[offset]) { return false }
+    }
+    true
+}
+
+priv fn whole(words: [podio.manifest.Word], term: str) -> podio.manifest.CensorSpan {
+    let source = words[0].text.clone()
+    let confidence = words[0].confidence
+    for offset in 1..words.len() {
+        source.push(" ")
+        source.push(words[offset].text)
+        confidence = std.f64.min(confidence, words[offset].confidence)
+    }
+    podio.manifest.CensorSpan { start: words[0].start, end: words[words.len() - 1].end,
+        term: term.clone(), source_text: source, confidence }
+}
+
+priv fn stem_span(word: podio.manifest.Word, token: podio.text.Token, stem: Stem,
+    first: u64) -> podio.manifest.CensorSpan {
+    let span = podio.manifest.CensorSpan { start: word.start, end: word.end, term: stem.term.clone(),
+        source_text: word.text.clone(), confidence: word.confidence }
+    // A length-changing lowercase or no complete character times makes the
+    // exact cut unknowable. Bleep too much rather than too little.
+    if word.chars.is_empty() || token.expanded { return span }
+    let begin = token.leading + first
+    let timed = false
+    for letter in begin..begin + stem.length {
+        let .Some(start) = word.chars[letter].start else { continue }
+        let .Some(end) = word.chars[letter].end else { continue }
+        if !timed || start < span.start { span.start = start }
+        if !timed || end > span.end { span.end = end }
+        timed = true
+    }
+    if timed {
+        span.start_inside_word = first > 0
+        span.end_inside_word = first + stem.length < token.length
+    }
+    span
+}
+
+priv fn stems_in(word: podio.manifest.Word, token: podio.text.Token, stems: Vec<Stem>,
+    mut spans: Vec<podio.manifest.CensorSpan>) {
+    let next = 0u64
+    let index = 0u64
+    for(offset, _) in std.text.char_indices(token.norm) {
+        if index >= next {
+            for stem in stems {
+                if token.norm[offset..token.norm.len()].starts_with(stem.norm) {
+                    spans.push(stem_span(word, token, stem, index))
+                    next = index + stem.length
+                    break
+                }
+            }
+        }
+        index += 1
+    }
+}
+
+pub fn find_spans(words: Vec<podio.manifest.Word>, list: WordList) -> Vec<podio.manifest.CensorSpan> {
+    let norms = [podio.text.analyze(word.text) for word in words]
+    let spans: Vec<podio.manifest.CensorSpan> = []
+    let word_index = 0u64
+    while word_index < words.len() {
+        let token = norms[word_index]
+        if list.allow.contains(token.norm) {
+            word_index += 1;
+            continue
+        }
+        let before = word_index
+        for phrase in list.phrases {
+            if matches(phrase, norms, word_index, list.allow) {
+                let end = word_index + phrase.tokens.len()
+                spans.push(whole(words.view_of()[word_index..end], phrase.term))
+                word_index = end
+                break
+            }
+        }
+        if before != word_index { continue }
+        let count = spans.len()
+        stems_in(words[word_index], token, list.stems, mut spans)
+        if count == spans.len() {
+            if list.exact.lookup(token.norm) is .Some(term) {
+                spans.push(whole(words.view_of()[word_index..word_index + 1], term))
+            }
+        }
+        word_index += 1
+    }
+    spans
+}

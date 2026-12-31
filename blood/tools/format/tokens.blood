@@ -1,0 +1,165 @@
+namespace format
+
+@derive(Copy, Eq) priv enum Kind { Word, Literal, Comment, Symbol, Operator, Prefix, TypeOpen, TypeClose }
+priv struct Token {
+    text: str, kind: Kind, lines: u64, space: bool = false, indent: u64 = 0,
+    width: u64 = 0, split: bool = false, arms: bool = false, argument_comma: bool = false,
+}
+priv struct Invalid { reason: str }
+
+priv fn byte(source: str, offset: u64) -> u8 { if offset < source.len() { source.byte(offset) } else { 0 } }
+priv fn word(value: u8) -> bool { std.text.is_ascii_alnum(value) || value == 95 || value >= 128 }
+priv fn comment_end(source: str, start: u64) -> u64 { source.find_from("\n", start) ?? source.len() }
+priv fn raw_end(source: str, start: u64) -> Option<u64> fails { Invalid } {
+    let quote = start + 1
+    while byte(source, quote) == 35 { quote += 1 }
+    if byte(source, quote) != 34 { return .None }
+    let close = "\""
+    close.push(source[start + 1..quote])
+    let offset = source.find_from(close, quote + 1) ?? fail Invalid { reason: "unterminated raw string" }
+    .Some(offset + close.len())
+}
+// Interpolation can contain quoted strings, raw strings and nested blocks.
+// Keep the entire outer literal as one indivisible token, including newlines.
+priv fn quoted_end(source: str, start: u64) -> u64 fails { Invalid } {
+    let quote = source.byte(start)
+    let offset = start + 1
+    let depth = 0u64
+    while offset < source.len() {
+        let current = source.byte(offset)
+        let next = byte(source, offset + 1)
+        if depth == 0 {
+            if current == quote { return offset + 1 }
+            if current == 92 || (quote == 34 && current == 36 && next == 36) {
+                offset += 2;
+                continue
+            }
+            if quote == 34 && current == 36 && next == 123 {
+                depth += 1;
+                offset += 2;
+                continue
+            }
+        } else {
+            if current is 34 | 39 {
+                offset = quoted_end(source, offset)?;
+                continue
+            }
+            if current == 114 && raw_end(source, offset)? is .Some(end) {
+                offset = end;
+                continue
+            }
+            if current == 47 && next == 47 {
+                offset = comment_end(source, offset);
+                continue
+            }
+            if current == 123 { depth += 1 }
+            if current == 125 { depth -= 1 }
+        }
+        offset += 1
+    }
+    fail Invalid { reason: "unterminated string" }
+}
+priv fn word_end(source: str, start: u64) -> u64 {
+    let offset = start
+    let number = std.text.is_ascii_digit(source.byte(start))
+    if source.byte(start) == 114 && byte(source, start + 1) == 35 { offset += 2 }
+    while offset < source.len() {
+        let current = source.byte(offset)
+        if word(current) {
+            offset += 1;
+            continue
+        }
+        if !number { break }
+        if current == 46 && std.text.is_ascii_digit(byte(source, offset + 1)) {
+            offset += 1;
+            continue
+        }
+        if (current == 43 || current == 45) && (source.byte(offset - 1) is 101 | 69) && byte(source, start + 1) != 120 {
+            offset += 1;
+            continue
+        }
+        break
+    }
+    offset
+}
+// A type argument list can nest. A comparison cannot contain an operator
+// inside such a list. Consume the closing angles singly, even next to '='.
+priv fn type_arguments(source: str, start: u64) -> bool {
+    let name = start
+    while name > 0 && source.byte(name - 1) == 32 { name -= 1 }
+    if name == 0 || !word(source.byte(name - 1)) { return false }
+    if name != start {
+        while name > 0 && word(source.byte(name - 1)) { name -= 1 }
+        if !std.text.is_ascii_upper(source.byte(name)) { return false }
+    }
+    let next = byte(source, start + 1)
+    if !word(next) && !(next is 40 | 32 | 91) { return false }
+    let depth = 1u64
+    let bounds = false
+    for offset in start + 1..source.len() {
+        let current = source.byte(offset)
+        if current == 60 { depth += 1 }
+        else if current == 62 {
+            depth -= 1
+            if depth == 0 { return !word(byte(source, offset + 1)) }
+        } else if current == 58 { bounds = true }
+        else if current == 43 && bounds { continue }
+        else if !word(current) && !std.text.is_ascii_space(current) &&
+            !(current is 46 | 44 | 91 | 93 | 40 | 41) { return false }
+    }
+    false
+}
+priv fn symbol(source: str, offset: u64, mut angles: u64) -> (Kind, u64) {
+    let current = source.byte(offset)
+    if current == 60 && type_arguments(source, offset) {
+        angles += 1;
+        return (.TypeOpen, offset + 1)
+    }
+    if current == 62 && angles > 0 {
+        angles -= 1;
+        return (.TypeClose, offset + 1)
+    }
+    if offset + 1 < source.len() && source.is_char_boundary(offset + 2) {
+        let pair = source[offset..offset + 2]
+        if pair == ".." { return (.Symbol, offset + if byte(source, offset + 2) == 61 { 3u64 } else { 2u64 }) }
+        if pair is "==" | "=>" | "->" | "!=" | ">=" | "<=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&&" | "||" | "??" |
+            "<<" | ">>" | "&=" | "|=" | "^=" { return (.Operator, offset + 2) }
+    }
+    if source[offset..offset + 1] is "=" | "+" | "-" | "*" | "/" | "%" | "<" | ">" | "|" | "&" | "^" {
+        return (.Operator, offset + 1)
+    }
+    (.Symbol, offset + 1)
+}
+priv fn next_token(source: str, offset: u64, mut angles: u64) -> (Kind, u64) fails { Invalid } {
+    let current = source.byte(offset)
+    if current == 47 && byte(source, offset + 1) == 47 { return (.Comment, comment_end(source, offset)) }
+    if current is 34 | 39 { return (.Literal, quoted_end(source, offset)?) }
+    if current == 114 && raw_end(source, offset)? is .Some(end) { return (.Literal, end) }
+    if word(current) { return (.Word, word_end(source, offset)) }
+    symbol(source, offset, mut angles)
+}
+priv fn tokens_of(source: str) -> Vec<Token> fails { Invalid } {
+    let tokens: Vec<Token> = []
+    let offset = 0u64
+    let lines = 0u64
+    let angles = 0u64
+    while offset < source.len() {
+        if std.text.is_ascii_space(source.byte(offset)) {
+            if source.byte(offset) == 10 { lines += 1 }
+            offset += 1
+            continue
+        }
+        let (kind, end) = next_token(source, offset, mut angles)?
+        let text = source[offset..end].clone()
+        let width = 0u64
+        // Only the literal's first line shares a row with the preceding code.
+        for character in text.chars() {
+            if character == 10 { break }
+            width += 1
+        }
+        tokens.push(Token { text, kind, lines, width })
+        lines = 0
+        offset = end
+    }
+    tokens
+}

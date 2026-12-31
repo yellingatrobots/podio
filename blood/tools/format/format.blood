@@ -1,0 +1,54 @@
+namespace format
+
+priv const COLUMNS: u64 = 120
+
+// Prefer a comma or a short-circuit boundary. Fall back to an opening
+// delimiter or an operator only if the expression has no such break.
+priv fn line_end(tokens: Vec<Token>, start: u64) -> u64 {
+    let columns = tokens[start].indent
+    let preferred = start
+    let chain = start
+    let other = start
+    for index in start..tokens.len() {
+        let token = tokens[index]
+        if index > start {
+            if token.lines > 0 { return index }
+            let previous = tokens[index - 1]
+            if previous.text is "," | "&&" | "||" || token.text is "needs" | "fails" {
+                preferred = index
+            } else if method(tokens, index) { chain = index }
+            else if previous.kind == .Operator || previous.text is "(" | "[" | "{" || token.kind == .Comment {
+                other = index
+            }
+            if token.space { columns += 1 }
+        }
+        columns += token.width
+        if columns <= COLUMNS { continue }
+        // Moving the receiver to a line of its own cannot help an oversized
+        // literal. Leave the call together and break before its argument.
+        if index > start && token.kind == .Literal && tokens[index - 1].text == "(" &&
+            token.width + token.indent > COLUMNS { return index }
+        if preferred > start { return preferred }
+        if chain > start { return chain }
+        if other > start { return other }
+    }
+    tokens.len()
+}
+priv fn formatted(source: str) -> str fails { Invalid } {
+    let tokens = tokens_of(source)?
+    layout(mut tokens)?
+    let output = ""
+    let start = 0u64
+    while start < tokens.len() {
+        let end = line_end(tokens, start)
+        if start > 0 && tokens[start].lines > 1 { output.push("\n") }
+        for _column in 0..tokens[start].indent { output.push(" ") }
+        for index in start..end {
+            if index > start && tokens[index].space { output.push(" ") }
+            output.push(tokens[index].text)
+        }
+        output.push("\n")
+        start = end
+    }
+    output
+}

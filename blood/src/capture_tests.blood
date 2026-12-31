@@ -1,0 +1,21 @@
+namespace podio.capture
+
+test "the system default is backend-specific and an unlisted name passes through" {
+    let list = Listing { backend: "openal", devices: [] }
+    assert list.resolve(.None)? == ""
+    assert list.resolve(.Some("unlisted"))? == "unlisted"
+    list.backend = "pulse"
+    assert list.resolve(.None)? == "default"
+    assert (try list.resolve(.Some("0"))).is_err()
+}
+
+test "only force allows an irreplaceable recording to be overwritten" {
+    let ffmpeg = podio.ffmpeg.Ffmpeg { exe: "never-run" }
+    assert !record_command(ffmpeg, "openal", "", "test.wav", false).contains("-y")
+    assert record_command(ffmpeg, "openal", "RØDE PodMic USB", "bumper.wav", true) == ["never-run", "-hide_banner",
+        "-y",
+        "-f", "openal",
+        "-channels", "1", "-sample_rate", "48000", "-sample_size", "16", "-i", "RØDE PodMic USB", "-ac", "1", "-ar",
+        "48000", "-c:a", "pcm_s24le", "bumper.wav"]
+    assert record_command(ffmpeg, "pulse", "default", "test.wav", false)[3] == "pulse"
+}

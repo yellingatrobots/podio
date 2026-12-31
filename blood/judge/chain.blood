@@ -1,0 +1,45 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct TakeCase { media: str, dirs: Vec<str>, rig: Option<str>, unnamed: Option<str> }
+@derive(std.Json)
+priv struct Loaded { name: str, source: str, rig: str, delay: i64, chain: str, wordlist: Option<str> }
+@derive(std.Json)
+priv struct TemplateCase { media: Vec<str>, dirs: Vec<str> }
+@derive(std.Json)
+priv struct StageCase { source: str, floor: f64, models: str }
+@derive(std.Json)
+priv struct Filters { built: str, filters: str }
+
+priv fn chain_case(name: str, line: str) -> str needs { std.sys.Fs, podio.levels.Libm }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    try {
+        if name == "takes" {
+            let request = std.json.decode<TakeCase>(line)?
+            let take = podio.config.load_take(request.media, podio.rigs.Rigs { directories: request.dirs }, request.rig,
+                request.unnamed)?
+            return std.json.encode(Loaded { name: take.name, source: take.source, rig: take.rig,
+                delay: take.audio_delay_frames,
+                chain: podio.config.toml_value(podio.config.as_array(take.chain)), wordlist: take.wordlist })
+        }
+        if name == "templates" {
+            let input = std.json.decode<TemplateCase>(line)?
+            return std.json.encode(podio.config.episode_template(input.media, directories: input.dirs)?)
+        }
+        let input = std.json.decode<StageCase>(line)?
+        let data = podio.config.parse("judge", input.source)?
+        let specs = podio.config.specs(data, "judge")?
+        let built: Vec<podio.config.Spec> = []
+        for spec in specs {
+            let stage = podio.stages.build_stage(spec)?
+            built.push(stage.settings)
+        }
+        podio.stages.check_chain(specs, input.models)?
+        let measured = podio.levels.Measured { floor_db: input.floor }
+        let filters = podio.stages.build_chain(specs, measured, input.models)?
+        std.json.encode(Filters { built: podio.config.toml_value(podio.config.as_array(built)), filters })
+    } catch {
+        podio.config.Invalid { message } => std.json.encode(message),
+        _ => ?
+    }
+}

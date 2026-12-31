@@ -1,0 +1,51 @@
+namespace podio.censor
+
+pub fn output_path(source: str, picture: bool) -> str {
+    let suffix = if picture { ".mov" } else { ".wav" }
+    podio.path.sibling(source, "${podio.path.stem(source)}_censored$suffix")
+}
+
+pub fn threads() -> u64 needs { std.os.Libc } { std.num.max(1u64, std.num.min(8u64, std.os.cpu_count())) }
+
+pub fn detect(ffmpeg: podio.ffmpeg.Ffmpeg, adapter: podio.transcribe.Adapter, source: str,
+    list: podio.wordlist.WordList,
+    opts: podio.detect.Detection, threads: u64) -> (podio.manifest.Transcript, podio.manifest.Manifest)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, podio.ffmpeg.Failed, podio.transcribe.Failed } {
+    let tmp = podio.path.temporary_in(adapter.tmp)?
+    let wav = podio.path.join(tmp, "normalized.wav")
+    let words = try {
+        let _ = podio.ffmpeg.run(ffmpeg.normalize(source, wav, podio.ffmpeg.ASR_RATE))?
+        adapter.hear(wav, opts, threads)?
+    } catch {
+        error => {
+            std.sys.Fs.remove_tree(tmp)?;
+            fail error
+        }
+    }
+    std.sys.Fs.remove_tree(tmp)?
+    podio.detect.detect(source, move words, list, opts)
+}
+
+pub struct Detected { pub path: str, pub spans: Vec<podio.manifest.CensorSpan> }
+
+pub fn detect_into(ffmpeg: podio.ffmpeg.Ffmpeg, adapter: podio.transcribe.Adapter, source: str, directory: str,
+    name: str,
+    list: podio.wordlist.WordList,
+    opts: podio.detect.Detection, threads: u64) -> Detected
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad, podio.ffmpeg.Failed, podio.transcribe.Failed } {
+    let (transcript, manifest) = detect(ffmpeg, adapter, source, list, opts, threads)?
+    let path = podio.path.join(directory, "${name}_manifest.json")
+    std.sys.Fs.write_atomic(path, manifest.to_json(2)?)?
+    std.sys.Fs.write_atomic(podio.path.join(directory, "${name}_transcript.json"), transcript.to_json(2)?)?
+    Detected { path, spans: manifest.spans }
+}
+
+pub fn splice(ffmpeg: podio.ffmpeg.Ffmpeg, source: str, detected: Detected, directory: str, name: str) -> str
+    needs { std.sys.Process, std.sys.Fs, podio.levels.Libm } fails { std.sys.IoError, std.Malformed,
+    podio.bleep.Invalid, podio.ffmpeg.Failed } {
+    let path = podio.path.join(directory, "${name}_censored.wav")
+    podio.bleep.render_file(ffmpeg, source, detected.path, path, podio.bleep.TONE_HZ)?
+    path
+}

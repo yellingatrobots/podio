@@ -1,0 +1,233 @@
+namespace podio.autotune
+
+pub const CLEAR_DB: f64 = 40.0
+pub const EQ_STEP_DB: f64 = 0.5
+pub const EQ_WIDTH: f64 = 1.0
+pub const TOLERANCE_DB: f64 = 3.0
+priv const NAMES: [str; 5] = ["boom", "mud", "box", "presence", "air"]
+priv const BAND_FREQUENCIES: [f64; 5] = [110.0, 280.0, 560.0, 3300.0, 11000.0]
+
+pub struct Proposal { pub chain: Vec<podio.config.Spec>, pub reasons: Vec<str>, pub warnings: Vec<str> }
+priv struct Advice { key: str, value: toml.Value, why: str }
+
+pub fn centre(name: str) -> f64 {
+    for index in 0..NAMES.len() { if name == NAMES[index] { return BAND_FREQUENCIES[index] } }
+    assert false
+    std.f64.NAN
+}
+
+pub fn band(frequency: f64, width: f64, gain: f64) -> toml.Value {
+    let band_spec = podio.config.Spec.new()
+    band_spec.fields.insert("f", .Float(frequency))
+    band_spec.fields.insert("width", .Float(width))
+    band_spec.fields.insert("gain_db", .Float(gain))
+    band_spec.value()
+}
+
+pub fn bands(settings: podio.config.Spec) -> Vec<podio.config.Spec> {
+    let .Some(.Array(items)) = settings.fields.get_view("bands") else {
+        assert false;
+        return []
+    }
+    [podio.config.Spec.from_table(item) for item in items]
+}
+
+priv fn whole_db(decibels: f64) -> str { podio.clean.fixed(decibels, 0) }
+priv fn far(decibels: f64) -> str {
+    let side = if decibels > 0.0 { "over" } else { "under" }
+    "${whole_db(decibels.abs())} dB $side the reference voices"
+}
+
+priv fn equalizer(profile: podio.profile.Profile, settings: podio.config.Spec) -> Vec<Advice> {
+    // Only the five proposal frequencies belong to the rule. Preserve hand edits.
+    let centres = [frequency for frequency in BAND_FREQUENCIES]
+    let kept = [band_spec.value() for band_spec in bands(settings) if !centres.contains(podio.stages.num(band_spec,
+            "f"))]
+    let reasons: Vec<str> = []
+    for name in NAMES {
+        let off = profile.off(name)
+        if off.abs() <= TOLERANCE_DB { continue }
+        let gain = -((off / EQ_STEP_DB).round_ties_even() * EQ_STEP_DB).clamp(-6.0, 6.0)
+        kept.push(band(centre(name), EQ_WIDTH, gain))
+        reasons.push("the $name is ${far(off)}")
+    }
+    let why = if reasons.is_empty() { "no band is more than 3 dB from the reference voices" }
+    else { std.text.join(reasons, ", ") }
+    let out = [Advice { key: "bands", value: .Array(kept), why }]
+    if !reasons.is_empty() { out.push(Advice { key: "enabled", value: .Bool(true), why: "it has a band to set" }) }
+    out
+}
+
+pub fn denoiser_on() -> podio.config.Spec {
+    let settings = podio.config.Spec.new()
+    settings.fields.insert("track_noise", .Bool(false))
+    settings.fields.insert("noise_floor_db", .Str("floor+10"))
+    settings
+}
+
+priv fn denoise(profile: podio.profile.Profile) -> Vec<Advice> {
+    let room = profile.room_db ?? profile.floor_db
+    let name = if profile.room_db.is_none() { "noise floor" } else { "room" }
+    let clear = profile.speech_db - room
+    let why =
+        "the speech (${whole_db(profile.speech_db)} dB) is ${whole_db(clear)} dB over the $name (${whole_db(room)} dB)"
+    let out = [Advice { key: "enabled", value: .Bool(clear < CLEAR_DB), why }]
+    if clear < CLEAR_DB {
+        let short = 46.0 - clear
+        out.push(Advice { key: "reduction_db", value: .Float(short.round_ties_even().clamp(6.0, 18.0)),
+            why: "${whole_db(short)} dB short of 46 dB over the $name" })
+        for(key, value) in denoiser_on().fields.entries() {
+            out.push(Advice { key: key.clone(), value: value.clone(),
+                why: "what a denoiser that is on takes the most noise off with" })
+        }
+    }
+    out
+}
+
+priv fn gate(profile: podio.profile.Profile) -> Vec<Advice> {
+    let .Some(soft) = profile.soft_db else { return [] }
+    let margin = soft - profile.floor_db
+    let floor = whole_db(profile.floor_db)
+    let why = "the softest speech (${whole_db(soft)} dB) is ${whole_db(margin)} dB over the noise floor ($floor dB)"
+    let out = [Advice { key: "enabled", value: .Bool(margin >= 12.0), why }]
+    if margin >= 12.0 {
+        let over = (margin - 2.0).floor().clamp(6.0, 20.0).to_u64()
+        out.push(Advice { key: "threshold_db", value: .Str("floor+$over"),
+            why: "2 dB under the softest speech, in whole dB" })
+        out.push(Advice { key: "range_db", value: .Float(-15.0), why: "the room is turned down, not cut off" })
+    }
+    out
+}
+
+priv fn rule(profile: podio.profile.Profile, stage: podio.stages.Stage) -> Vec<Advice> {
+    match stage.kind {
+        .Highpass => {
+            let off = profile.off("boom")
+            if off > TOLERANCE_DB { return [Advice { key: "f", value: .Float(100.0), why: "the boom is ${far(off)}" }] }
+            [Advice { key: "f", value: .Float(80.0),
+                    why: "the boom is no more than 3 dB over the reference voices (${podio.clean.signed(off)} dB)" }]
+        },
+        .Afftdn => denoise(profile),
+        .Gate => gate(profile),
+        .Equalizer => equalizer(profile, stage.settings),
+        .RNNoise => [],
+        .Compressor => {
+            let threshold = (profile.speech_db + 3.0).round_ties_even().clamp(-60.0, 0.0)
+            let out = [Advice { key: "threshold_db", value: .Float(threshold),
+                    why: "3 dB over the speech (${whole_db(profile.speech_db)} dB)" }]
+            if profile.spread_db is .Some(spread) {
+                let ratio = if spread < 5.0 { 2.5 } else if spread < 8.0 { 3.0 } else { 4.0 }
+                out.push(Advice { key: "ratio", value: .Float(ratio),
+                    why: "the loud phrases are ${whole_db(spread)} dB over the quiet ones" })
+            }
+            out
+        },
+        .Deesser => {
+            let off = profile.ess_db - podio.profile.REFERENCE_ESS_DB
+            let level = if off < -TOLERANCE_DB { 0.2 } else if off < TOLERANCE_DB { 0.4 } else { 0.5 }
+            [Advice { key: "intensity", value: .Float(level), why: "the \"s\" is ${far(off)}" }]
+        }
+    }
+}
+
+// Compare resolved dB values, not the spelling of an automatic threshold.
+// A denoiser model is a string but not a dB value. Bands are a multiset.
+priv fn plain(value: toml.Value, measured: podio.levels.Measured) -> str {
+    if value is .Str(text) {
+        if (try podio.levels.resolve_db(.Text(text.clone()),
+            measured)) is .Ok(decibels) { return podio.config.toml_value(.Float(decibels)) }
+    }
+    if value is .Array(items) {
+        let keys = [podio.config.toml_value(band) for band in items]
+        keys.sort()
+        return std.text.join(keys, ",")
+    }
+    podio.config.toml_value(value)
+}
+
+priv fn shown(value: toml.Value) -> str {
+    match value {
+        .Str(text) => text.clone(),
+        .Bool(enabled) => if enabled { "on" } else { "off" },
+        .Float(number) => podio.text.general(number),
+        .Array(items) => {
+            if items.is_empty() { return "none" }
+            let parts: Vec<str> = []
+            for entry in items {
+                let band = podio.config.Spec.from_table(entry)
+                let frequency = podio.text.general(podio.stages.num(band, "f"))
+                let gain = podio.text.general(podio.stages.num(band, "gain_db"))
+                let sign = if gain.starts_with("-") { "" } else { "+" }
+                parts.push("$frequency Hz $sign$gain dB")
+            }
+            std.text.join(parts, ", ")
+        },
+        _ => podio.config.toml_value(value)
+    }
+}
+
+pub fn setting(spec: podio.config.Spec, key: str) -> toml.Value {
+    let .Some(value) = spec.fields.lookup(key) else {
+        assert false;
+        return .Bool(false)
+    }
+    value
+}
+
+pub fn changes(before: Vec<podio.config.Spec>, after: Vec<podio.config.Spec>,
+    measured: podio.levels.Measured) -> Vec<str>
+    fails { podio.config.Invalid } {
+    if before.len() != after.len() { fail podio.config.Invalid { message: "the chains have different lengths" } }
+    let lines: Vec<str> = []
+    for index in 0..before.len() {
+        let old = podio.stages.build_stage(before[index])?.settings
+        let now = podio.stages.build_stage(after[index])?.settings
+        for(key, value) in now.fields.entries() {
+            let was = setting(old, key)
+            if plain(was, measured) != plain(value,
+                measured) { lines.push("${now.name()} $key ${shown(was)} -> ${shown(value)}") }
+        }
+    }
+    lines
+}
+
+pub fn set_stages(chain: Vec<podio.config.Spec>, untouched: Vec<podio.config.Spec>) -> Vec<str>
+    fails { podio.config.Invalid } {
+    let original = Map.new<str, str>()
+    for spec in untouched {
+        let stage = podio.stages.build_stage(spec)?
+        original.insert(spec.name(), podio.config.toml_value(stage.settings.value()))
+    }
+    let names: Vec<str> = []
+    for spec in chain {
+        let value = podio.config.toml_value(podio.stages.build_stage(spec)?.settings.value())
+        if original.lookup(spec.name()) != .Some(value) && !names.contains(spec.name()) { names.push(spec.name()) }
+    }
+    names
+}
+
+pub fn propose(profile: podio.profile.Profile, chain: Vec<podio.config.Spec>, keep: Vec<str>) -> Proposal
+    fails { podio.config.Invalid } {
+    let measured = podio.levels.Measured { floor_db: profile.floor_db }
+    let out = Proposal { chain: [], reasons: [], warnings: [] }
+    for spec in chain {
+        let stage = podio.stages.build_stage(spec)?
+        let changed = spec.clone()
+        let name = spec.name()
+        if !keep.contains(name) {
+            for advice in rule(profile, stage) {
+                let now = setting(stage.settings, advice.key)
+                if plain(now, measured) == plain(advice.value, measured) { continue }
+                changed.fields.insert(advice.key.clone(), advice.value.clone())
+                out.reasons.push("$name ${advice.key} ${shown(now)} -> ${shown(advice.value)}: ${advice.why}")
+            }
+        }
+        let _ = podio.stages.build_stage(changed)?
+        out.chain.push(changed)
+    }
+    if profile.true_peak_db >= 0.0 {
+        let peak = podio.clean.signed(profile.true_peak_db)
+        out.warnings.push("the take is clipped: its true peak is $peak dBTP, and no stage puts back what was cut off")
+    }
+    out
+}

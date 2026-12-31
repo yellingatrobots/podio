@@ -1,0 +1,18 @@
+namespace podio.judge
+
+@derive(std.Json)
+priv struct Tracks { full: Vec<Option<f64>>, voice: Vec<Option<f64>>, samples: u64 }
+@derive(std.Json)
+priv struct Speech { mean: f64, loud: f64, voiced: Vec<u64>, @std.Json(raw) bounds: str }
+
+priv fn speech_case(line: str) -> str needs { podio.levels.Libm } fails { std.json.Bad } {
+    let input = std.json.decode<Tracks>(line)?
+    let full = [level ?? std.f64.NEG_INFINITY for level in input.full]
+    let voice = [level ?? std.f64.NEG_INFINITY for level in input.voice]
+    let bounds = try { std.json.encode(podio.speech.speech_bounds(full, voice, input.samples)?) }
+    catch {
+        podio.config.Invalid { message } => std.json.encode(message)
+    }
+    std.json.encode(Speech { mean: podio.speech.mean_level(full), loud: podio.speech.speech_level(full),
+        voiced: podio.speech.voiced_windows(voice), bounds })
+}

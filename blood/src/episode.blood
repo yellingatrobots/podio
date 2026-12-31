@@ -1,0 +1,246 @@
+namespace podio.episode
+
+pub const BACKUP_SUFFIX: str = ".bak"
+
+// TOML table order does not change meaning. Array order does, including
+// the bands of an equalizer. Integral floats can be written as integers.
+pub fn same(left: toml.Value, right: toml.Value) -> bool {
+    match left {
+        .Table(entries) => {
+            let .Table(other) = right else { return false }
+            if entries.len() != other.len() { return false }
+            for entry in entries {
+                let .Some(value) = right.get(entry.key) else { return false }
+                if !same(entry.value, value) { return false }
+            }
+            true
+        },
+        .Array(items) => {
+            let .Array(other) = right else { return false }
+            if items.len() != other.len() { return false }
+            for index in 0..items.len() { if !same(items[index], other[index]) { return false } }
+            true
+        },
+        .Int(integer) => {
+            if right is .Float(decimal) { return decimal == integer.to_f64() }
+            right is .Int(other) && integer == other
+        },
+        .Float(decimal) => {
+            if right is .Int(integer) { return decimal == integer.to_f64() }
+            right is .Float(other) && decimal == other
+        },
+        .Str(text) => right is .Str(other_text) && text == other_text,
+        .Bool(flag) => right is .Bool(other_flag) && flag == other_flag,
+        .DateTime { raw, .. } => right is .DateTime { raw: other, .. } && raw == other
+    }
+}
+
+pub fn take_table(old: podio.config.Spec, name: str, rig: str, original: Vec<podio.config.Spec>,
+    chain: Vec<podio.config.Spec>) -> podio.config.Spec fails { podio.config.Invalid } {
+    let table = podio.config.Spec.new()
+    if name != rig || old.fields.get_view("rig").is_some() { table.fields.insert("rig", .Str(rig.clone())) }
+    for key in ["audio_delay_frames", "censor"] {
+        if old.fields.lookup(key) is .Some(override) { table.fields.insert(key.clone(), override.clone()) }
+    }
+    if original.len() != chain.len() { fail podio.config.Invalid { message: "the chains have different lengths" } }
+    for index in 0..chain.len() {
+        let was = podio.stages.build_stage(original[index])?.settings
+        let now = podio.stages.build_stage(chain[index])?.settings
+        if was.name() != now.name() { fail podio.config.Invalid { message: "the chains have different stages" } }
+        let own = podio.config.Spec.new()
+        for(key, value) in now.fields.entries() {
+            if !same(podio.autotune.setting(was, key), value) { own.fields.insert(key.clone(), value.clone()) }
+        }
+        if !own.fields.is_empty() { table.fields.insert(now.name(), own.value()) }
+    }
+    table
+}
+
+priv fn bare(name: str) -> bool {
+    for index in 0..name.len() {
+        let byte = name.byte(index)
+        if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '_' { return false }
+    }
+    !name.is_empty()
+}
+priv fn key(name: str) -> str { if bare(name) { name.clone() } else { podio.config.toml_value(.Str(name.clone())) } }
+
+pub fn section(name: str, table: podio.config.Spec) -> str {
+    if table.fields.is_empty() { return "" }
+    let header = "takes.${key(name)}"
+    let own = ""
+    let tables: Vec<str> = []
+    for(field, value) in table.fields.entries() {
+        if value is .Table(entries) {
+            let lines = "[$header.${key(field)}]"
+            for entry in entries { lines.push("\n${entry.key} = ${podio.config.toml_value(entry.value)}") }
+            tables.push(lines)
+        } else { own.push("\n$field = ${podio.config.toml_value(value)}") }
+    }
+    let out = if own.is_empty() { "" } else { "[$header]$own" }
+    for stage_table in tables {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(stage_table)
+    }
+    out.push("\n")
+    out
+}
+
+// Read a possible header in isolation. The TOML parser already understands
+// quoted keys, dots within names, escape sequences and trailing comments.
+priv fn header(line: str, name: str) -> Option<bool> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("[") { return .None }
+    let .Ok(data) = try toml.parse(trimmed) else { return .None }
+    if trimmed.starts_with("[[") { return .Some(false) }
+    let .Some(takes) = data.get("takes") else { return .Some(false) }
+    .Some(takes.get(name).is_some())
+}
+
+priv fn replace(text: str, name: str, section: str) -> str {
+    let lines: Vec<str> = []
+    let start = 0u64
+    for index in 0..text.len() {
+        if text.byte(index) == '\n' {
+            lines.push(text[start..index + 1].clone());
+            start = index + 1
+        }
+    }
+    if start < text.len() { lines.push(text[start..text.len()].clone()) }
+    let own: Vec<bool> = []
+    let inside = false
+    for line in lines {
+        inside = header(line, name) ?? inside;
+        own.push(inside)
+    }
+    // Trailing comments and blank lines introduce the next table.
+    for distance in 0..lines.len() {
+        let index = lines.len() - 1 - distance
+        if !own[index] || (index + 1 < lines.len() && own[index + 1]) { continue }
+        if lines[index].trim().is_empty() || lines[index].trim().starts_with("#") { own[index] = false }
+    }
+    let out = ""
+    let written = false
+    for index in 0..lines.len() {
+        if !own[index] { out.push(lines[index]) }
+        else if !written {
+            out.push(section);
+            written = true
+        }
+    }
+    if !written && !section.is_empty() {
+        if !text.is_empty() && !text.ends_with("\n\n") { out.push(if text.ends_with("\n") { "\n" } else { "\n\n" }) }
+        out.push(section)
+    }
+    out
+}
+
+priv fn said(data: toml.Value, name: str, replacement: Option<podio.config.Spec>) -> toml.Value
+    fails { podio.config.Invalid } {
+    let episode = podio.config.Spec.from_table(data)
+    let takes = podio.config.Spec.from_table(podio.config.table(data, "takes", "", "[takes]")?)
+    if replacement is .Some(new) { takes.fields.insert(name.clone(), new.value()) }
+    let found = podio.config.Spec.new()
+    for(key, value) in takes.fields.entries() {
+        if value is .Table(entries) && entries.is_empty() { continue }
+        found.fields.insert(key.clone(), value.clone())
+    }
+    episode.fields.insert("takes", found.value())
+    episode.value()
+}
+
+// Keep the bytes for the backup, and the parsed tables for the comparison.
+priv struct Revision { path: str, old: Option<str>, data: toml.Value, table: podio.config.Spec }
+
+priv fn Revision.rewrite(revision: Revision, name: str) -> str fails { podio.config.Invalid } {
+    let changed = replace(revision.old ?? "", name, section(name, revision.table))
+    let wanted = said(revision.data, name, .Some(revision.table.clone()))?
+    let message = "${revision.path}: [takes.$name] is not written as tables of its own "
+    message.push("(an inline table, dotted keys, or a form podio does not know), ")
+    message.push("so podio cannot replace it and has written nothing; ")
+    message.push("write it as [takes.$name] and [takes.$name.STAGE] tables")
+    let refusal = podio.config.Invalid { message }
+    let .Ok(got) = try toml.parse(changed) else { fail refusal }
+    if !same(said(got, name, .None)?, wanted) { fail refusal }
+    changed
+}
+
+priv fn rewritten(text: str, name: str, table: podio.config.Spec, path: str) -> str fails { podio.config.Invalid } {
+    let data = podio.config.parse(path, text)?
+    Revision { path: path.clone(), old: .Some(text.clone()), data, table: table.clone() }.rewrite(name)?
+}
+
+priv fn read(directory: str, name: str, rig: str, original: Vec<podio.config.Spec>,
+    chain: Vec<podio.config.Spec>) -> Revision needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed } {
+    let path = podio.path.join(directory, podio.config.EPISODE_CONFIG)
+    let old: Option<str> = if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+    let data = podio.config.parse(path, old ?? "")?
+    let takes = podio.config.table(data, "takes", path, "[takes]")?
+    let now = podio.config.Spec.from_table(podio.config.table(takes, name, path, "[takes.$name]")?)
+    Revision { path, old, data, table: take_table(now, name, rig, original, chain)? }
+}
+
+pub fn take_section(directory: str, name: str, rig: str, original: Vec<podio.config.Spec>,
+    chain: Vec<podio.config.Spec>) -> str needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed } {
+    let revision = read(directory, name, rig, original, chain)?
+    section(name, revision.table)
+}
+
+pub fn write_take(directory: str, name: str, rig: str, original: Vec<podio.config.Spec>,
+    chain: Vec<podio.config.Spec>) -> Option<str> needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError, std.Malformed } {
+    let revision = read(directory, name, rig, original, chain)?
+    let changed = revision.rewrite(name)?
+    let Revision { path, old, .. } = move revision
+    if changed == (old ?? "") { return .None }
+    if old is .Some(text) { std.sys.Fs.write_atomic("$path$BACKUP_SUFFIX", text)? }
+    std.sys.Fs.write_atomic(path, changed)?
+    .Some(path)
+}
+
+pub fn rig_text(name: str, chain: Vec<podio.config.Spec>, frames: i64, take: str) -> str
+    fails { podio.config.Invalid } {
+    let out = "# $name: a rig that podio tune wrote, from the take $take.\n#\n"
+    out.push("# The full chain in order, each setting as that take was set. Levels are\n")
+    out.push("# dB throughout; \"floor\" means the measured noise floor of a take.\n")
+    if frames != 0 { out.push("\naudio_delay_frames = $frames\n") }
+    for spec in chain {
+        let settings = podio.stages.build_stage(spec)?.settings
+        out.push("\n[[stage]]\nname = ${podio.config.toml_value(.Str(settings.name()))}\n")
+        for(key, value) in settings.fields.entries() {
+            if key != "name" { out.push("$key = ${podio.config.toml_value(value)}\n") }
+        }
+    }
+    out
+}
+
+pub fn rig_path(directory: str, name: str, force: bool) -> str needs { std.sys.Fs } fails { podio.config.Invalid,
+    std.sys.IoError } {
+    if !bare(name) {
+        let rejected = podio.text.repr(name)
+        fail podio.config.Invalid {
+            message: "a rig is named with letters, digits, - and _, not $rejected: its name is the name of its file"
+        }
+    }
+    let path = podio.path.join(directory, "$name.toml")
+    if std.sys.Fs.exists(path)? && !force {
+        fail podio.config.Invalid { message: "the rig $name is already at $path; --force writes over it" }
+    }
+    path
+}
+
+pub fn write_rig(path: str, chain: Vec<podio.config.Spec>, frames: i64, take: str) needs { std.sys.Fs }
+    fails { podio.config.Invalid, std.sys.IoError } {
+    let text = rig_text(podio.path.stem(path), chain, frames, take)?
+    let back = podio.config.specs(podio.config.parse(path, text)?, path)?
+    let mismatch = podio.config.Invalid { message: "$path: the written rig would not give the requested chain" }
+    if back.len() != chain.len() { fail mismatch }
+    for index in 0..chain.len() {
+        if !same(podio.stages.build_stage(back[index])?.settings.value(),
+            podio.stages.build_stage(chain[index])?.settings.value()) { fail mismatch }
+    }
+    std.sys.Fs.make_dir_all(podio.path.parent(path))?
+    std.sys.Fs.write_atomic(path, text)?
+}

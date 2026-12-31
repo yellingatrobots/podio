@@ -1,0 +1,187 @@
+namespace podio.session
+
+priv fn start_search(words: Vec<str>) -> Session fails { podio.config.Invalid } {
+    let profile = podio.profile.reference_take()
+    let stages = std.text.join([
+        "{name='highpass'}",
+        "{name='afftdn',enabled=false}",
+        "{name='rnnoise',enabled=false}",
+        "{name='gate',enabled=true,range_db=-15}",
+        "{name='eq'}",
+        "{name='compressor',ratio=3}",
+        "{name='deesser'}"
+    ], ", ")
+    let data = podio.config.parse("test", "stage=[$stages]")?
+    Session { profile, chain: podio.config.specs(data, "test")?, seed: 1, events: [.Heard(words.clone())] }
+}
+
+priv fn listen(pair: Pair, lever: podio.levers.Lever) -> (f64, f64) fails { podio.config.Invalid } {
+    (lever.read(pair.first, floor_db: -64.0)?, lever.read(pair.second, floor_db: -64.0)?)
+}
+
+priv fn prefer(mut session: Session, lever: podio.levers.Lever, favourite: f64) -> Position
+    fails { podio.config.Invalid } {
+    session.events.push(.Picked(lever.name.clone()))
+    for _ in 0..MOST_ANSWERS {
+        let pos = replay(session)?
+        let .Some(pair) = pos.pair else { return pos }
+        let (one, two) = listen(pair, lever)?
+        let nearer = (one - favourite).abs() < (two - favourite).abs()
+        session.events.push(.Answered(if nearer { "first" } else { "second" }))
+    }
+    fail podio.config.Invalid { message: "${lever.name} was not set within $MOST_ANSWERS answers" }
+}
+
+test "one search reaches a nearby favourite, two reach any favourite within every lever's resolution" {
+    let base = start_search(["nothing"])?
+    let tape = std.tape.fresh(904)
+    for name in podio.levers.NAMES {
+        let lever = podio.levers.lever(name)?
+        let width = lever.high() - lever.low()
+        for trial in 0..200 {
+            let favourite = lever.low() + width * tape.pick(1000001).to_f64() / 1000000.0
+            let start = lever.snapped(lever.low() + width * tape.pick(1000001).to_f64() / 1000000.0)
+            let session = base.clone()
+            session.seed = trial
+            session.chain = lever.write(base.chain, start)?
+            let near = (favourite - lever.read(session.chain, floor_db: -64.0)?).abs() <= width / 2.0
+            let once = prefer(mut session, lever, favourite)?
+            if near { assert (lever.read(once.chain, floor_db: -64.0)? - favourite).abs() <= lever.resolution }
+            let twice = prefer(mut session, lever, favourite)?
+            assert (lever.read(twice.chain, floor_db: -64.0)? - favourite).abs() <= lever.resolution
+        }
+    }
+}
+
+test "the stronger answer keeps its half whichever was played first, same keeps the gentler half" {
+    let mud = podio.levers.lever("mud")?
+    let session = start_search(["muddy"])?
+    session.events.push(.Picked("mud"))
+    let heard: Vec<f64> = []
+    for seed in 0..40 {
+        session.seed = seed
+        let .Some(pair) = replay(session)?.pair else {
+            assert false;
+            return
+        }
+        let (first, second) = listen(pair, mud)?
+        assert (first, second) == (-3.0, -1.0) || (first, second) == (-1.0, -3.0)
+        heard.push(first)
+        session.events.push(.Answered(if first == -3.0 { "first" } else { "second" }))
+        let pos = replay(session)?
+        let .Comparing { lower, upper, .. } = pos.state else {
+            assert false;
+            return
+        }
+        assert lower == -4.0 && upper == -2.0
+        let .Some(told) = pos.told else {
+            assert false;
+            return
+        }
+        assert told.lever == "mud" && told.first == first && told.second == second && told.kept == -3.0
+        session.undo()?
+    }
+    assert heard.contains(-1.0) && heard.contains(-3.0)
+    session.events.push(.Answered("same"))
+    let .Comparing { lower, upper, .. } = replay(session)?.state else {
+        assert false;
+        return
+    }
+    assert lower == -2.0 && upper == 0.0
+}
+
+test "only confirmation changes a lever; returning to its old value skips confirmation" {
+    let mud = podio.levers.lever("mud")?
+    let session = start_search(["muddy"])?
+    let won = prefer(mut session, mud, -4.0)?
+    assert mud.read(won.chain, floor_db: -64.0)? == -3.5
+    assert won.state is .Choosing && won.left == ["box"]
+    session.undo()?
+    let pos = replay(session)?
+    let .Confirming { lever, before, after } = pos.state else {
+        assert false;
+        return
+    }
+    assert lever == "mud" && before == 0.0 && after == -3.5
+    assert mud.read(pos.chain, floor_db: -64.0)? == 0.0
+    let .Some(pair) = pos.pair else {
+        assert false;
+        return
+    }
+    let (first_value, second_value) = listen(pair, mud)?
+    assert (first_value, second_value) == (-3.5, 0.0) || (first_value, second_value) == (0.0, -3.5)
+    session.events.push(.Answered(if first_value == 0.0 { "first" } else { "second" }))
+    let kept = replay(session)?
+    assert chain_json(kept.chain) == chain_json(session.chain)
+    assert kept.state is .Choosing && kept.left == ["box"]
+    let even = start_search(["uneven"])?
+    let done = prefer(mut even, podio.levers.lever("compression")?, 3.0)?
+    assert done.state is .Finished && done.answers == 3 && chain_json(done.chain) == chain_json(even.chain)
+}
+
+test "changing lever abandons the search, not its suggestion; manual picks can continue after finishing" {
+    let session = start_search(["muddy"])?
+    session.events.push(.Picked("mud"))
+    session.events.push(.Answered("first"))
+    session.events.push(.Picked("box"))
+    let switched = replay(session)?
+    assert switched.state is .Comparing { lever: "box", .. }
+    assert chain_json(switched.chain) == chain_json(session.chain)
+    assert prefer(mut session, podio.levers.lever("box")?, -2.0)?.left.contains("mud")
+    let many = start_search(["muddy", "dull", "uneven", "harsh_s"])?
+    for name in ["mud", "box", "presence"] {
+        let lever = podio.levers.lever(name)?
+        assert prefer(mut many, lever, lever.strong)?.state is .Choosing
+    }
+    many.events.push(.Picked("air"))
+    for _ in 0..4 {
+        if replay(many)?.pair.is_none() { break }
+        many.events.push(.Answered("same"))
+    }
+    let finished = replay(many)?
+    assert finished.answers >= MOST_ANSWERS && finished.state is .Finished && !finished.left.is_empty()
+    many.events.push(.Picked("deess"))
+    assert replay(many)?.state is .Comparing { lever: "deess", .. }
+    let echo = replay(start_search(["echoey"])?)?
+    assert echo.state is .Finished && echo.notes[0].starts_with("echoey: no stage takes the echo")
+}
+
+test "invalid sessions, events and unavailable gate thresholds explain the refusal" {
+    let session = start_search(["choppy"])?
+    let .Err(none) = try session.undo() else {
+        assert false;
+        return
+    }
+    assert none.message == "nothing to undo: no lever was picked yet"
+    session.events.push(.Answered("first"))
+    let .Err(no_pair) = try replay(session) else {
+        assert false;
+        return
+    }
+    assert no_pair.message == "there is no pair to answer: pick a lever first"
+    session.undo()?
+    session.chain = podio.levers.lever("gate_depth")?.write(session.chain, 0.0)?
+    session.events.push(.Picked("gate_threshold"))
+    let .Err(gate) = try replay(session) else {
+        assert false;
+        return
+    }
+    assert gate.message.contains("the gate is off") && gate.message.contains("set gate_depth first")
+    session.undo()?
+    session.events.push(.Picked("treble"))
+    let .Err(bad) = try replay(session) else {
+        assert false;
+        return
+    }
+    assert bad.message.starts_with("no lever 'treble'; the levers are: gate_depth, ") && bad.message.ends_with("deess")
+    let .Err(invalid) = try from_json("not json") else {
+        assert false;
+        return
+    }
+    assert invalid.message.starts_with("not a session of podio tune")
+    let .Err(version) = try from_json("{\"version\":2}") else {
+        assert false;
+        return
+    }
+    assert version.message == "it is of form 2, and this podio reads form 1"
+}

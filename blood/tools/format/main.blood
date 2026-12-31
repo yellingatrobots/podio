@@ -1,0 +1,49 @@
+namespace format
+
+priv fn visit(path: str, check: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed,
+    Invalid } {
+    if std.sys.Fs.stat(path)?.kind == .Dir {
+        let count = 0u64
+        for entry in std.sys.Fs.list(path)? {
+            if entry.name.starts_with(".") || entry.name == "out" { continue }
+            if entry.kind == .Dir || (entry.kind == .File && entry.name.ends_with(".blood")) {
+                count += visit(std.path.join(path, entry.name), check)?
+            }
+        }
+        return count
+    }
+    let source = std.sys.Fs.read_text(path)?
+    let pretty = try { formatted(source)? } catch {
+        Invalid { reason } => fail Invalid { reason: "$path: $reason" }
+    }
+    if pretty == source { return 0 }
+    if check { std.sys.Stdio.eprintln("not formatted: $path") }
+    else { std.sys.write_text(path, pretty)? }
+    1
+}
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let check = false
+    let paths: Vec<str> = []
+    let index = 0u64
+    while std.sys.Env.arg(index) is .Some(arg) {
+        if arg == "--check" { check = true }
+        else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("usage: format [--check] [file or directory ...]");
+            return 2
+        }
+        else { paths.push(arg.clone()) }
+        index += 1
+    }
+    if paths.is_empty() { paths.push(".") }
+    let changed = 0u64
+    for path in paths {
+        changed += try { visit(path, check)? } catch {
+            Invalid { reason } => {
+                std.sys.Stdio.eprintln(reason);
+                return 2
+            },
+            _ => ?,
+        }
+    }
+    if check && changed > 0 { 1 } else { 0 }
+}

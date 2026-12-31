@@ -6,6 +6,20 @@ import shutil
 
 import pytest
 
+from blood.judge import blackbox
+
+
+def pytest_terminal_summary(terminalreporter):
+    calls = blackbox.CALLS
+    terminalreporter.write_line(f"binary: {len(calls)} invocations across {len(set(calls))} test cases")
+
+
+@pytest.fixture(autouse=True)
+def isolate_doubles(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("PODIO_TEST_"):
+            monkeypatch.delenv(key)
+
 
 @pytest.fixture(autouse=True)
 def no_user_config(tmp_path_factory, monkeypatch):

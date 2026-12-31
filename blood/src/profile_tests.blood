@@ -1,0 +1,28 @@
+namespace podio.profile
+
+pub fn reference_take() -> Profile {
+    let tone = Map.new<str, f64>()
+    for band in BANDS { if band != "mid" { tone.insert(band.clone(), reference(band)) } }
+    let clips = Map.new<str, Vec<f64>>()
+    for name in ["typical", "loudest", "ess", "room"] { clips.insert(name.clone(), [0.0, EXCERPT_SECONDS]) }
+    Profile { floor_db: -64.0, speech_db: -21.0, room_db: .Some(-64.0), soft_db: .Some(-49.0),
+        true_peak_db: -3.0, tone, ess_db: REFERENCE_ESS_DB, spread_db: .Some(REFERENCE_SPREAD_DB), excerpts: clips }
+}
+
+test "a short continuous voice has no room, softness or spread, and one excerpt" {
+    provide { podio.levels.Libm } {
+        let windows = Vec.filled(100, -22.0f64)
+        let bands = Vec.filled(7, windows.clone())
+        let measured = profile("clip", full: windows.clone(), voice: windows, bands: bands, samples: 47999,
+            floor: -70.0,
+            peak: 0.0)?
+        assert measured.room_db.is_none() && measured.soft_db.is_none() && measured.spread_db.is_none()
+        assert measured.tone.get("mud")? == 0.0
+        for pair in measured.excerpts.values_view() { assert pair[0] == 0.0 && pair[1] == 0.999 }
+    }
+}
+
+test "distance from the nearest vowel looks both ways" {
+    let distance = distances([1, 5], 7)
+    assert distance[0] == 1 && distance[1] == 0 && distance[3] == 2 && distance[4] == 1 && distance[6] == 1
+}

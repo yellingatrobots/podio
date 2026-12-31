@@ -1,0 +1,100 @@
+namespace podio.speech
+
+// A part is a count of 10 ms windows and their level in dB.
+priv fn track(parts: Vec<(u64, f64)>) -> Vec<f64> {
+    let levels: Vec<f64> = []
+    for(count, level) in parts { for _ in 0..count { levels.push(level) } }
+    levels
+}
+
+priv fn edges(full: Vec<f64>, voice: Vec<f64>) -> (f64, f64) needs { podio.levels.Libm }
+    fails { podio.config.Invalid } {
+    let .Some(bounds) = speech_bounds(full, voice, full.len() * podio.ffmpeg.SPEECH_WINDOW_SAMPLES)? else {
+        fail podio.config.Invalid { message: "expected speech" }
+    }
+    (bounds.start, bounds.end)
+}
+
+test "handles stop at the recording; knocks, breaths and distant unvoiced sounds stay out" {
+    provide { podio.levels.Libm } {
+        let room = -60.0f64
+        let word = track([(100, room), (100, 0.0), (100, room)])
+        assert edges(word, word)? == (0.9, 2.1)
+        let short = track([(5, room), (100, 0.0), (5, room)])
+        assert edges(short, short)? == (0.0, 1.1)
+        let silent = track([(200, std.f64.NEG_INFINITY), (100, 0.0), (100, room)])
+        assert edges(silent, silent)? == (1.9, 3.1)
+        let knock = track([(50, room), (100, 0.0), (100, room), (3, 0.0), (50, room)])
+        assert edges(knock, knock)? == (0.4, 1.6)
+        let hiss = track([(50, room), (100, 0.0), (100, room), (30, 0.0), (50, room)])
+        let voice = track([(50, room), (100, 0.0), (100, room), (30, -30.0), (50, room)])
+        assert edges(hiss, voice)? == (0.4, 1.6)
+        let breaths = track([(30, room), (30, -25.0), (20, room), (100, 0.0), (30, room), (30, -25.0), (30, room)])
+        let voiced = track([(30, room), (30, -35.0), (20, room), (100, 0.0), (30, room), (30, -35.0), (30, room)])
+        assert edges(breaths, voiced)? == (0.7, 1.9)
+        assert speech_bounds([], [], 0)?.is_none()
+    }
+}
+
+test "onsets, releases and short vowels bridge exactly 120 ms of quiet" {
+    provide { podio.levels.Libm } {
+        for gap in [4u64, 6, 12, 13, 30] {
+            let full = track([(50, -60.0), (50, 0.0), (gap, -60.0), (3, -8.0), (50, -60.0)])
+            let voice = track([(50, -60.0), (50, 0.0), (gap, -60.0), (3, -30.0), (50, -60.0)])
+            let end = if gap <= 12 { (113 + gap).to_f64() / 100.0 } else { 1.1 }
+            assert edges(full, voice)?.1 == end
+            full.reverse()
+            voice.reverse()
+            let start = if gap <= 12 { 0.4 } else { (43 + gap).to_f64() / 100.0 }
+            assert edges(full, voice)?.0 == start
+            let both = track([(50, -60.0), (3, 0.0), (gap, -60.0), (3, 0.0), (50, -60.0)])
+            if gap <= 12 { assert edges(both, both)? == (0.4, (66 + gap).to_f64() / 100.0) }
+            else { assert speech_bounds(both, both, both.len() * 480)?.is_none() }
+        }
+    }
+}
+
+test "follow a continuous fall only; measure speech from loud windows" {
+    provide { podio.levels.Libm } {
+        let tail = track([(50, -60.0), (50, 0.0), (5, -12.0), (5, -22.0), (5, -28.0), (5, -40.0), (50, -60.0)])
+        assert edges(tail, tail)?.1 == 1.25
+        let broken = track([(50, -60.0), (50, 0.0), (5, -28.0), (2, -60.0), (20, -28.0), (50, -60.0)])
+        assert edges(broken, broken)?.1 == 1.15
+        assert (speech_level(track([(100, -20.0), (500, -60.0)])) + 20.0).abs() < 0.00001
+        assert (speech_level(track([(100, -20.0), (1, -10.0)])) + 19.6).abs() <= 0.1
+    }
+}
+
+test "the last partial window rounds down to milliseconds, never past the file" {
+    provide { podio.levels.Libm } {
+        let word = Vec.filled(101, 0.0f64)
+        let .Some(end) = speech_bounds(word, word, 48240)? else {
+            assert false;
+            return
+        }
+        assert end.start == 0.0 && end.end == 1.005
+        let .Some(last) = speech_bounds(word, word, 48479)? else {
+            assert false;
+            return
+        }
+        assert last.end == 1.009 && last.end <= 48479.0 / 48000.0
+        let early = track([(20, 0.0), (81, -60.0)])
+        let .Some(bounds) = speech_bounds(early, early, 48240)? else {
+            assert false;
+            return
+        }
+        assert bounds.start == 0.0 && bounds.end == 0.3
+        for samples in [48000u64, 48481] {
+            let .Err(error) = try speech_bounds(word, word, samples) else {
+                assert false;
+                return
+            }
+            assert error.message.contains("not the windows of a recording")
+        }
+        let .Err(error) = try speech_bounds([0.0, 0.0], [0.0], 960) else {
+            assert false;
+            return
+        }
+        assert error.message.contains("not of one recording")
+    }
+}
