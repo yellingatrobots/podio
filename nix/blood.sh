@@ -4,7 +4,11 @@
 set -euo pipefail
 export PATH=@clang@/bin:$PATH
 compiler=@out@/libexec/blood/blood
-[ "$(@coreutils@/bin/uname -s)" = Linux ] || exec "$compiler" "$@"
+if [ "$(@coreutils@/bin/uname -s)" != Linux ]; then
+  # Without SDKROOT, Blood links against the SDK of an installed Xcode, which the linker of Nix refuses.
+  export SDKROOT=@sdkroot@
+  exec "$compiler" "$@"
+fi
 loader="$(< @clang@/nix-support/dynamic-linker)"
 lib=/lib
 [ "$(@coreutils@/bin/uname -m)" != x86_64 ] || lib=/lib64

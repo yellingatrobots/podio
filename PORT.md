@@ -59,5 +59,6 @@ No live capture, playback or inference in these runs. RNNoise's click test needs
 97 aligned words and two complete takes; `models.py --real` and `real.py` are
 opt-in, not part of this cutover. Help is fixed at 80 columns. Exact diagnostics
 for arbitrary malformed TOML or session JSON and nonfinite stored profiles are
-not established. The cutover checks ran on aarch64-linux; x86_64-linux and
-Apple silicon macOS were evaluated, not executed.
+not established. The cutover checks ran on aarch64-linux. `nix flake check`,
+with the quick judges, has since passed on Apple silicon macOS; the extended
+judges have not run there. x86_64-linux was evaluated, not executed.

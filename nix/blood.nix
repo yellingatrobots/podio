@@ -1,4 +1,4 @@
-{ stdenvNoCC, fetchurl, clang_21, bubblewrap, coreutils, bash }:
+{ stdenvNoCC, fetchurl, clang_21, bubblewrap, apple-sdk, coreutils, bash }:
 let
   version = "0.0.26";
   builds = {
@@ -22,7 +22,8 @@ stdenvNoCC.mkDerivation {
     cp -r . $out/libexec/blood
     substitute ${./blood.sh} $out/bin/blood --subst-var out \
       --subst-var-by shell ${bash}/bin/bash --subst-var-by clang ${clang_21} \
-      --subst-var-by coreutils ${coreutils} --subst-var-by bubblewrap "${if stdenvNoCC.hostPlatform.isLinux then bubblewrap else ""}"
+      --subst-var-by coreutils ${coreutils} --subst-var-by bubblewrap "${if stdenvNoCC.hostPlatform.isLinux then bubblewrap else ""}" \
+      --subst-var-by sdkroot "${if stdenvNoCC.hostPlatform.isDarwin then apple-sdk.sdkroot else ""}"
     chmod +x $out/bin/blood
   '';
   meta.platforms = builtins.attrNames builds;
