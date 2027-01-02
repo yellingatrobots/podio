@@ -30,7 +30,11 @@ pub shareable extern service Libm {
     fn log10(value: f64) -> f64 = "log10"
 }
 
-pub fn db_to_linear(decibels: f64) -> f64 needs { Libm } { Libm.pow(10.0, decibels / 20.0) }
+// On macOS, LLVM turns pow(10.0, x) into Apple's __exp10, which can differ
+// from pow in the last bit. black_box hides the constant from it.
+pub fn db_to_linear(decibels: f64) -> f64 needs { Libm } {
+    Libm.pow(std.f64.black_box(10.0), decibels / 20.0)
+}
 
 // Python float() allows underscores between digits, but not adjacent
 // to the sign, exponent marker, decimal point or another underscore.

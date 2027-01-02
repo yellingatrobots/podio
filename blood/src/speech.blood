@@ -9,7 +9,10 @@ priv const HANDLE: u64 = 10
 @derive(std.Json, Copy)
 pub struct Bounds { pub start: f64, pub end: f64 }
 
-pub fn power(decibels: f64) -> f64 needs { podio.levels.Libm } { podio.levels.Libm.pow(10.0, decibels / 10.0) }
+// black_box: see podio.levels.db_to_linear.
+pub fn power(decibels: f64) -> f64 needs { podio.levels.Libm } {
+    podio.levels.Libm.pow(std.f64.black_box(10.0), decibels / 10.0)
+}
 
 // Python 3.12 sums floats with a compensated partial sum. Keep the low
 // part too: a last-bit difference can choose another equally loud excerpt.
